@@ -230,7 +230,7 @@ metadata:
     capabilities: Basic Install
     categories: Networking
     com.redhat.openshift.versions: v4.18
-    containerImage: quay.io/mooyeg/ocp-kea-dhcp:v0.0.36
+    containerImage: quay.io/mooyeg/ocp-kea-dhcp:v0.0.37
     description: Manages ISC Kea DHCP servers on Kubernetes and OpenShift
     operators.operatorframework.io/builder: operator-sdk-v1.38.0
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
@@ -254,6 +254,7 @@ spec:
         KeaControlAgent is the Schema for the keacontrolagents API.
         It manages a Kea Control Agent deployment that provides a REST API
         for managing Kea DHCP servers.
+
 
         The resource is deprecated: ISC deprecated the Kea Control Agent in Kea 3.0 and removed it
         in Kea 3.2. Each daemon serves its own HTTP control socket instead; see
