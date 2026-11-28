@@ -48,7 +48,7 @@ Manages a **Kea DHCPv4 server** (`kea-dhcp4` daemon).
 - PXE boot parameters (`next-server`, `boot-file-name`)
 
 **Deployment:**
-- `container.image` — override the default per-component Kea container image (defaults: `kea-dhcp4`, `kea-dhcp6`, `kea-ctrl-agent`, `kea-dhcp-ddns` from `docker.cloudsmith.io/isc/docker/`)
+- `container.image` — override the default per-component Kea container image (defaults: `kea-dhcp4`, `kea-dhcp6`, `kea-dhcp-ddns` from `docker.cloudsmith.io/isc/docker/`). `KeaControlAgent` has no default and requires it.
 - `replicas` — number of pods (set to 2 for HA)
 - `hostNetwork` — enable host networking for direct L2 access
 - `placement` — nodeSelector, tolerations, affinity
@@ -70,6 +70,90 @@ Manages a **Kea DHCPv4 server** (`kea-dhcp4` daemon).
 | `ConfigApplyError` | The configuration is valid but a ConfigMap write failed; the workload keeps the last applied configuration and the reconcile retries |
 | `ModeChangeRequiresMigration` | `high-availability` was added or removed on a running server; see [Changing between standalone and HA](ha.md#changing-between-standalone-and-ha) |
 | `CredentialsUnavailable` | A referenced credential Secret or key does not exist; the running pods are left alone until it does |
+
+### HTTP control socket and its Service
+
+With `control-socket.socket-type: http`, the operator creates a ClusterIP
+Service `<name>-dhcp4` on `socket-port` (`<name>-dhcp6` for
+`KeaDhcp6Server`). The socket accepts every Kea command, including
+configuration changes, and the CRDs don't expose its authentication or TLS
+yet. Keep it on loopback (the default `socket-address`, `127.0.0.1`) unless
+clients outside the pod need it. If they do, listen on `0.0.0.0` and allow
+only those clients with a NetworkPolicy.
+
+A NetworkPolicy that selects the Kea pods isolates **all** their ingress on
+the pod network, not only the control port. List every other port the pods
+serve there too, or you cut them off. That includes DHCP itself when clients
+or relays reach Kea over the pod network: add a rule for UDP 67 (DHCPv4) or
+UDP 547 (DHCPv6) from the relays' addresses. DHCP served on a NAD (secondary
+network) is outside Kubernetes NetworkPolicy; on OpenShift it is filtered by
+MultiNetworkPolicy instead, if that is enabled and a policy selects the NAD.
+Either way, check enforcement on the path your DHCP traffic actually takes:
+a client still gets a lease once the policy is in place.
+Example for a `KeaDhcp4Server` named `dhcp4-example` in `kea-system`, with
+the control socket on port 8001 and the Stork agent enabled:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dhcp4-example-ingress
+  namespace: kea-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: dhcp4-example
+      app.kubernetes.io/component: dhcp4
+  policyTypes: [Ingress]
+  ingress:
+  # Kea control API: only the named clients.
+  - ports:
+    - {protocol: TCP, port: 8001}
+    from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: netops
+      podSelector:
+        matchLabels:
+          kea-api-client: "true"
+  # Stork agent: the Stork server (KeaStorkServer) in this namespace.
+  - ports:
+    - {protocol: TCP, port: 8080}
+    from:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/component: stork-server
+  # Stork Prometheus exporter: OpenShift user-workload monitoring, and the
+  # router, for the <name>-dhcp4-stork metrics Route the operator creates on
+  # OpenShift (without it the Route answers 503).
+  - ports:
+    - {protocol: TCP, port: 9547}
+    from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: openshift-user-workload-monitoring
+    - namespaceSelector:
+        matchLabels:
+          policy-group.network.openshift.io/ingress: ""
+```
+
+The `namespaceSelector` and `podSelector` sit in one `from` entry, so a
+client must match both. Check the policy from both sides before you rely on
+it: a request from an allowed client gets a Kea response, one from any other
+pod times out, and DHCP clients still get leases.
+
+```bash
+# allowed: a pod labelled kea-api-client=true in netops
+oc -n netops run kea-api-ok --rm -it --restart=Never --labels=kea-api-client=true \
+  --image=registry.access.redhat.com/ubi9/ubi-minimal -- \
+  curl -s -m 5 -H 'Content-Type: application/json' -d '{"command":"version-get"}' \
+  http://dhcp4-example-dhcp4.kea-system.svc:8001/
+# denied: the same request without the label
+oc -n netops run kea-api-denied --rm -it --restart=Never \
+  --image=registry.access.redhat.com/ubi9/ubi-minimal -- \
+  curl -s -m 5 -H 'Content-Type: application/json' -d '{"command":"version-get"}' \
+  http://dhcp4-example-dhcp4.kea-system.svc:8001/ || echo denied
+```
 
 ### Lease storage
 
@@ -160,14 +244,22 @@ All other fields (database, hooks, HA, logging, container settings) are identica
 
 ## KeaControlAgent (kca)
 
+> **Deprecated, and not functional as deployed.** ISC deprecated the Kea
+> Control Agent in Kea 3.0, removed it in Kea 3.2, and publishes no Control
+> Agent image, so `container.image` is required. Even with an image, the
+> operator-managed agent runs in its own pod and cannot reach the daemons'
+> control sockets. Use an HTTP `control-socket` on each daemon instead. See
+> [control-agent.md](control-agent.md) for the upgrade notes and the
+> migration checklist.
+
 Manages the **Kea Control Agent** (`kea-ctrl-agent` daemon).
 
 ### What It Does
 
-The Control Agent exposes a RESTful HTTP API for managing Kea daemons. It is required for:
-- HA peer communication between DHCP servers
-- Remote management and monitoring
-- Sending configuration and lease commands
+The Control Agent exposes a RESTful HTTP API and forwards commands to Kea
+daemons over UNIX sockets. HA peers and the Stork agent do not use it, and
+in this operator it runs in its own pod, which cannot reach the daemons'
+sockets (see [control-agent.md](control-agent.md)).
 
 The operator:
 - Renders `kea-ctrl-agent.conf`
@@ -175,6 +267,9 @@ The operator:
 - Always creates a Service exposing the HTTP port
 
 ### Key Spec Fields
+
+**Image (required):**
+- `container.image` — an image you build and maintain; there is no default
 
 **HTTP Endpoint:**
 - `http-host` — listen address (default: `"0.0.0.0"`)
@@ -185,7 +280,7 @@ The operator:
 - `tls.certRequired` — whether client certificates are required
 
 **Daemon Communication:**
-- `control-sockets` — UNIX control sockets for each managed daemon:
+- `control-sockets` — UNIX control sockets for each managed daemon (`socket-type: unix` only):
   - `dhcp4` — DHCPv4 server socket (e.g., `/var/run/kea/kea-dhcp4-ctrl.sock`)
   - `dhcp6` — DHCPv6 server socket
   - `d2` — DDNS server socket
@@ -195,23 +290,6 @@ The operator:
 - `authentication.realm` — auth realm
 - `authentication.clients[]` — inline credentials (user/password)
 - `authentication.credentialsSecretRef` — reference to a Secret with credentials
-
-### Relationship to Other Components
-
-The Control Agent acts as a gateway to other Kea daemons. In a typical deployment:
-
-```
-External Client → KeaControlAgent (HTTP :8000)
-                    → kea-dhcp4 (unix socket)
-                    → kea-dhcp6 (unix socket)
-                    → kea-dhcp-ddns (unix socket)
-```
-
-For HA, each DHCP server's partner communicates through the Control Agent:
-
-```
-Server1 kea-dhcp4 → Server2 KeaControlAgent → Server2 kea-dhcp4
-```
 
 ---
 
@@ -295,7 +373,7 @@ spec:
     <KeaDhcp4ServerSpec>
   dhcp6:          # Creates KeaDhcp6Server "my-kea-dhcp6"
     <KeaDhcp6ServerSpec>
-  controlAgent:   # Creates KeaControlAgent "my-kea-ctrl-agent"
+  controlAgent:   # Deprecated; creates KeaControlAgent "my-kea-ctrl-agent"
     <KeaControlAgentSpec>
   dhcpDdns:       # Creates KeaDhcpDdns "my-kea-ddns"
     <KeaDhcpDdnsSpec>
