@@ -71,6 +71,80 @@ Manages a **Kea DHCPv4 server** (`kea-dhcp4` daemon).
 | `ModeChangeRequiresMigration` | `high-availability` was added or removed on a running server; see [Changing between standalone and HA](ha.md#changing-between-standalone-and-ha) |
 | `CredentialsUnavailable` | A referenced credential Secret or key does not exist; the running pods are left alone until it does |
 
+### HTTP control socket and its Service
+
+With `control-socket.socket-type: http`, the operator creates a ClusterIP
+Service `<name>-dhcp4` on `socket-port` (`<name>-dhcp6` for
+`KeaDhcp6Server`). The socket accepts every Kea command, including
+configuration changes, and the CRDs don't expose its authentication or TLS
+yet. Keep it on loopback (the default `socket-address`, `127.0.0.1`) unless
+clients outside the pod need it. If they do, listen on `0.0.0.0` and allow
+only those clients with a NetworkPolicy.
+
+A NetworkPolicy that selects the Kea pods isolates **all** their ingress on
+the pod network, not only the control port. List every other port the pods
+serve there too, or you cut them off. DHCP traffic on a NAD (secondary
+network) is not governed by Kubernetes NetworkPolicy on OVN-Kubernetes.
+Example for a `KeaDhcp4Server` named `dhcp4-example` in `kea-system`, with
+the control socket on port 8001 and the Stork agent enabled:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dhcp4-example-ingress
+  namespace: kea-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: dhcp4-example
+      app.kubernetes.io/component: dhcp4
+  policyTypes: [Ingress]
+  ingress:
+  # Kea control API: only the named clients.
+  - ports:
+    - {protocol: TCP, port: 8001}
+    from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: netops
+      podSelector:
+        matchLabels:
+          kea-api-client: "true"
+  # Stork agent: the Stork server (KeaStorkServer) in this namespace.
+  - ports:
+    - {protocol: TCP, port: 8080}
+    from:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/component: stork-server
+  # Stork Prometheus exporter: OpenShift user-workload monitoring.
+  - ports:
+    - {protocol: TCP, port: 9547}
+    from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: openshift-user-workload-monitoring
+```
+
+The `namespaceSelector` and `podSelector` sit in one `from` entry, so a
+client must match both. Check the policy from both sides before you rely on
+it: a request from an allowed client gets a Kea response, and one from any
+other pod times out.
+
+```bash
+# allowed: a pod labelled kea-api-client=true in netops
+oc -n netops run kea-api-ok --rm -it --restart=Never --labels=kea-api-client=true \
+  --image=registry.access.redhat.com/ubi9/ubi-minimal -- \
+  curl -s -m 5 -H 'Content-Type: application/json' -d '{"command":"version-get"}' \
+  http://dhcp4-example-dhcp4.kea-system.svc:8001/
+# denied: the same request without the label
+oc -n netops run kea-api-denied --rm -it --restart=Never \
+  --image=registry.access.redhat.com/ubi9/ubi-minimal -- \
+  curl -s -m 5 -H 'Content-Type: application/json' -d '{"command":"version-get"}' \
+  http://dhcp4-example-dhcp4.kea-system.svc:8001/ || echo denied
+```
+
 ### Lease storage
 
 With memfile leases (no `lease-database`, or `type: memfile`), Kea keeps its lease file under `/var/lib/kea`. `leaseStorage` chooses the volume behind that directory:

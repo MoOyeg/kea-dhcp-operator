@@ -289,8 +289,9 @@ const (
 )
 
 // stopIfCannotRun reports a spec that cannot run (see ctrlAgentSpecProblem)
-// in the status and returns true, leaving the workload alone. It warns once
-// per problem, not on every reconcile: the condition carries the state, the
+// in the status and returns true, leaving the workload alone. It warns when
+// the problem appears or changes and stays quiet while the stored condition
+// already names it: the condition carries the state, the
 // event marks the change.
 func (r *KeaControlAgentReconciler) stopIfCannotRun(ctx context.Context, agent *keav1alpha1.KeaControlAgent) (bool, error) {
 	reason, msg := ctrlAgentSpecProblem(&agent.Spec)

@@ -396,6 +396,14 @@ Release 2 (A2, B2, D) was validated on the same cluster on November 24, 2026 wit
 
 The validation found two defects, both fixed before merge: the `kea-dhcp` SCC did not allow `persistentVolumeClaim` volumes, so no server with a lease claim could start, and the bundle CSV lacked the Secret `delete` the cleanup needs (a test now compares the CSV with the generated RBAC). Not covered on a cluster: DHCPv6 claims, which have no VLAN with DHCPv6 on this cluster.
 
+Control Agent deprecation and the HA listener port (PRs #12 and #13) have parser, container and envtest evidence only. Before they ship, a cluster must show:
+
+- **Upgrade and recovery.** After an in-place OLM upgrade, a `KeaControlAgent` stored without an image reports `ImageRequired` and its workload is untouched; setting an image and UNIX sockets resumes reconciliation with `Deprecated` kept; the warnings are not repeated while the cause is unchanged. HA servers without `http-listener-port` are not restarted.
+- **Standalone direct API.** A client outside the pod sends a command to a standalone server's HTTP control socket through the operator's Service and gets a Kea response.
+- **NetworkPolicy.** With the example from [CRD documentation](crds.md#http-control-socket-and-its-service), a request from an allowed client is answered and a request from another pod is refused, while HA peers and Stork keep working.
+- **Externally reachable HA layout.** An HA pair with the control socket on `0.0.0.0` and its own `http-listener-port` reaches `load-balancing`; the rendered listener, the peer URLs, and the headless and per-pod Service ports and `targetPort`s agree; the control API answers through its Service from outside the pods.
+- **Catalog validation.** The bundle passes the catalog pipelines with the `KeaControlAgent` example removed.
+
 Release 1 left one known limitation from Step 2: the per-ordinal ConfigMaps were updated in place, so a failed write could leave ordinal 0 on the new configuration and ordinal 1 on the old one until the retry succeeded. B2 removes that window.
 
 Steps 4 and 5 can be developed in either order once failure propagation and mode guards exist, but HA durability must pass before the combined release. CI and tests should accompany each PR rather than arrive only in H2. Update [CRD documentation](crds.md), [architecture](architecture.md), [HA examples](ha.md), and [quickstart](quickstart.md) in the PR that changes their behavior.
