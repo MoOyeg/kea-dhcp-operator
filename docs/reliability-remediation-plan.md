@@ -408,7 +408,7 @@ Control Agent deprecation and the HA listener port (PRs #12 and #13) were valida
 
 Not covered: two-VLAN isolation, DHCPv6 HA (no DHCPv6 VLAN on the cluster), DHCP relays, a MultiNetworkPolicy on the NAD, and the actual catalog pipelines with their secret scanner, which run when the release PRs are opened. Before release, the published bundle must be built from the merged `main` (the tested code plus the documented fixes) and pass those pipelines.
 
-Tracked separately: render-error Warning events repeat on every retry (12 in 20 seconds during the collision check), and a spec that cannot run leaves an earlier `Ready=True` next to `ConfigurationValid=False`.
+Tracked separately: render-error Warning events repeat on every retry (12 in 20 seconds during the collision check; #15), and a spec that cannot run leaves an earlier `Ready=True` next to `ConfigurationValid=False` (#14).
 
 Release 1 left one known limitation from Step 2: the per-ordinal ConfigMaps were updated in place, so a failed write could leave ordinal 0 on the new configuration and ordinal 1 on the old one until the retry succeeded. B2 removes that window.
 
