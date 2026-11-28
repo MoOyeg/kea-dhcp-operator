@@ -123,13 +123,18 @@ spec:
     - podSelector:
         matchLabels:
           app.kubernetes.io/component: stork-server
-  # Stork Prometheus exporter: OpenShift user-workload monitoring.
+  # Stork Prometheus exporter: OpenShift user-workload monitoring, and the
+  # router, for the <name>-dhcp4-stork metrics Route the operator creates on
+  # OpenShift (without it the Route answers 503).
   - ports:
     - {protocol: TCP, port: 9547}
     from:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: openshift-user-workload-monitoring
+    - namespaceSelector:
+        matchLabels:
+          policy-group.network.openshift.io/ingress: ""
 ```
 
 The `namespaceSelector` and `podSelector` sit in one `from` entry, so a
