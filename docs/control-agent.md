@@ -37,8 +37,9 @@ will drop the resource in a future release.
   `UnsupportedControlSocket` and `ControlAgentRemovedUpstream` warnings are
   sent when the problem appears or changes, and are suppressed while it stays
   the same. Suppression relies on the stored condition, so a reconcile whose
-  status write fails can repeat the warning. Other events, such as
-  `Reconciled`, are not affected.
+  status write fails can repeat the warning. Render errors
+  (`ConfigRenderError`) follow the same rule; `Normal` events such as
+  `Reconciled` are not affected.
 - **Recovery.** Set `container.image` and use UNIX sockets, and the operator
   reconciles the object again. That restores reconciliation only; see the
   note above about what the deployed agent can reach.

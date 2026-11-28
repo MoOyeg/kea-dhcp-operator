@@ -754,12 +754,14 @@ func (r *KeaDhcp4ServerReconciler) blockDhcp4ModeChange(ctx context.Context, ser
 // failDhcp4Render records a specification that cannot be rendered and stops
 // the reconcile before anything is written.
 func (r *KeaDhcp4ServerReconciler) failDhcp4Render(ctx context.Context, server *keav1alpha1.KeaDhcp4Server, err error) (ctrl.Result, error) {
-	markConfigInvalid(&server.Status.Conditions, "RenderError", err.Error())
+	changed := markConfigInvalid(&server.Status.Conditions, "RenderError", err.Error())
 	server.Status.Phase = keav1alpha1.PhaseError
 	if statusErr := r.Status().Update(ctx, server); statusErr != nil {
 		log.FromContext(ctx).Error(statusErr, "failed to update status after config render error")
 	}
-	r.Recorder.Eventf(server, corev1.EventTypeWarning, "ConfigRenderError", "Failed to render configuration: %v", err)
+	if changed {
+		r.Recorder.Eventf(server, corev1.EventTypeWarning, "ConfigRenderError", "Failed to render configuration: %v", err)
+	}
 	return ctrl.Result{}, fmt.Errorf("rendering config: %w", err)
 }
 

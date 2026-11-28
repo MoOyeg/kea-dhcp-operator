@@ -208,11 +208,21 @@ const reasonConfigurationInvalid = "ConfigurationInvalid"
 // an invalid spec goes through here (TestConfigInvalidAlwaysClearsReady
 // enforces it). The next reconcile of a valid spec sets Ready from the
 // workload again.
-func markConfigInvalid(conditions *[]keav1alpha1.ConditionStatus, reason, message string) {
-	setCondition(conditions, keav1alpha1.ConditionTypeConfigValid, string(metav1.ConditionFalse), reason, message)
+//
+// It reports whether ConfigurationValid changed, that is, was not already
+// False with the same reason and message. Callers send their Warning event
+// only then, so a problem that persists across retries is announced once and
+// the stored condition carries it from there (#15). A failed status write
+// leaves the old condition stored, so the next retry announces it again.
+func markConfigInvalid(conditions *[]keav1alpha1.ConditionStatus, reason, message string) (changed bool) {
+	notValid := string(metav1.ConditionFalse)
+	prev := findCondition(*conditions, keav1alpha1.ConditionTypeConfigValid)
+	changed = prev == nil || prev.Status != notValid || prev.Reason != reason || prev.Message != message
+	setCondition(conditions, keav1alpha1.ConditionTypeConfigValid, notValid, reason, message)
 	setCondition(conditions, keav1alpha1.ConditionTypeReady, string(metav1.ConditionFalse), reasonConfigurationInvalid,
 		"The configuration is invalid ("+reason+"); see the ConfigurationValid condition. "+
 			"Pods from an earlier configuration may still be running.")
+	return changed
 }
 
 // findCondition returns the condition of the given type, or nil.

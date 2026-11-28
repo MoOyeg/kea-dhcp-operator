@@ -77,7 +77,7 @@ func TestConfigInvalidAlwaysClearsReady(t *testing.T) {
 		}
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil || fn.Name.Name == "markConfigInvalid" {
+			if !ok || fn.Body == nil || fn.Name.Name == testFnMarkConfigInvalid {
 				continue
 			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
