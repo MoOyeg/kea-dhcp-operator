@@ -1,0 +1,406 @@
+---
+# StatefulSet
+metadata:
+  annotations:
+    kea.openshift.io/applied-generation: "0"
+    kea.openshift.io/config-revision: 622f7a26b8
+    kea.openshift.io/template-revision: "4"
+  labels:
+    app.kubernetes.io/component: dhcp4
+    app.kubernetes.io/instance: ha-test
+    app.kubernetes.io/managed-by: kea-operator
+    app.kubernetes.io/name: kea
+    app.kubernetes.io/part-of: kea-dhcp
+  name: ha-test-dhcp4
+  namespace: default
+  ownerReferences:
+  - apiVersion: kea.openshift.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: KeaDhcp4Server
+    name: ha-test
+    uid: uid-ha-test
+spec:
+  podManagementPolicy: Parallel
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: dhcp4
+      app.kubernetes.io/instance: ha-test
+      app.kubernetes.io/managed-by: kea-operator
+      app.kubernetes.io/name: kea
+      app.kubernetes.io/part-of: kea-dhcp
+  serviceName: ha-test-dhcp4-hl
+  template:
+    metadata:
+      annotations:
+        kea.openshift.io/config-hash: 622f7a26b89dd0ad
+      labels:
+        app.kubernetes.io/component: dhcp4
+        app.kubernetes.io/instance: ha-test
+        app.kubernetes.io/managed-by: kea-operator
+        app.kubernetes.io/name: kea
+        app.kubernetes.io/part-of: kea-dhcp
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: dhcp4
+                  app.kubernetes.io/instance: ha-test
+                  app.kubernetes.io/managed-by: kea-operator
+                  app.kubernetes.io/name: kea
+                  app.kubernetes.io/part-of: kea-dhcp
+              topologyKey: kubernetes.io/hostname
+            weight: 100
+      containers:
+      - command:
+        - /usr/sbin/kea-dhcp4
+        - -c
+        - /etc/kea/kea-dhcp4.conf
+        image: docker.cloudsmith.io/isc/docker/kea-dhcp4:3.0.2
+        name: dhcp4
+        resources: {}
+        securityContext:
+          capabilities:
+            add:
+            - NET_RAW
+            - NET_BIND_SERVICE
+            drop:
+            - ALL
+        volumeMounts:
+        - mountPath: /etc/kea
+          name: kea-active-config
+          readOnly: true
+        - mountPath: /var/run/kea
+          name: kea-run
+        - mountPath: /var/lib/kea
+          name: kea-leases
+      initContainers:
+      - command:
+        - sh
+        - -c
+        - |-
+          set -e; chmod 750 /var/run/kea; ordinal=${HOSTNAME##*-}; cp /etc/kea/configs/${ordinal}/kea-dhcp4.conf /etc/kea/active/kea-dhcp4.conf; echo "Selected config for ordinal ${ordinal}"
+          if echo "ha-test-dhcp4-0.ha-test-dhcp4-hl.default.svc.cluster.local" | grep -q "^ha-test-dhcp4-${ordinal}\."; then
+            pod_ip=$(hostname -i | awk '{print $1}')
+            sed -i "s|ha-test-dhcp4-0.ha-test-dhcp4-hl.default.svc.cluster.local|$pod_ip|g" /etc/kea/active/kea-dhcp4.conf
+            echo "This server: ha-test-dhcp4-0.ha-test-dhcp4-hl.default.svc.cluster.local -> $pod_ip (pod IP)"
+          else
+            resolved=""
+            for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+              resolved=$(nslookup ha-test-dhcp4-0.default.svc.cluster.local 2>/dev/null | tail -n +3 | awk '/^Address/{print $NF}' | grep -v ':' | head -1)
+              if [ -n "$resolved" ]; then break; fi
+              echo "Waiting for DNS resolution of ha-test-dhcp4-0.default.svc.cluster.local (attempt $i)..."
+              sleep 2
+            done
+            if [ -n "$resolved" ]; then
+              sed -i "s|ha-test-dhcp4-0.ha-test-dhcp4-hl.default.svc.cluster.local|$resolved|g" /etc/kea/active/kea-dhcp4.conf
+              echo "Resolved ha-test-dhcp4-0.ha-test-dhcp4-hl.default.svc.cluster.local -> $resolved (via ha-test-dhcp4-0.default.svc.cluster.local)"
+            else
+              echo "WARNING: Could not resolve ha-test-dhcp4-0.default.svc.cluster.local, keeping hostname"
+            fi
+          fi
+          if echo "ha-test-dhcp4-1.ha-test-dhcp4-hl.default.svc.cluster.local" | grep -q "^ha-test-dhcp4-${ordinal}\."; then
+            pod_ip=$(hostname -i | awk '{print $1}')
+            sed -i "s|ha-test-dhcp4-1.ha-test-dhcp4-hl.default.svc.cluster.local|$pod_ip|g" /etc/kea/active/kea-dhcp4.conf
+            echo "This server: ha-test-dhcp4-1.ha-test-dhcp4-hl.default.svc.cluster.local -> $pod_ip (pod IP)"
+          else
+            resolved=""
+            for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+              resolved=$(nslookup ha-test-dhcp4-1.default.svc.cluster.local 2>/dev/null | tail -n +3 | awk '/^Address/{print $NF}' | grep -v ':' | head -1)
+              if [ -n "$resolved" ]; then break; fi
+              echo "Waiting for DNS resolution of ha-test-dhcp4-1.default.svc.cluster.local (attempt $i)..."
+              sleep 2
+            done
+            if [ -n "$resolved" ]; then
+              sed -i "s|ha-test-dhcp4-1.ha-test-dhcp4-hl.default.svc.cluster.local|$resolved|g" /etc/kea/active/kea-dhcp4.conf
+              echo "Resolved ha-test-dhcp4-1.ha-test-dhcp4-hl.default.svc.cluster.local -> $resolved (via ha-test-dhcp4-1.default.svc.cluster.local)"
+            else
+              echo "WARNING: Could not resolve ha-test-dhcp4-1.default.svc.cluster.local, keeping hostname"
+            fi
+          fi
+        image: docker.io/busybox:1.37
+        name: config-selector
+        resources: {}
+        securityContext:
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - mountPath: /etc/kea/active
+          name: kea-active-config
+        - mountPath: /var/run/kea
+          name: kea-run
+        - mountPath: /etc/kea/configs/0
+          name: kea-config-0
+          readOnly: true
+        - mountPath: /etc/kea/configs/1
+          name: kea-config-1
+          readOnly: true
+      serviceAccountName: ha-test-kea
+      volumes:
+      - emptyDir: {}
+        name: kea-active-config
+      - emptyDir: {}
+        name: kea-run
+      - emptyDir: {}
+        name: kea-leases
+      - configMap:
+          name: ha-test-dhcp4-0-622f7a26b8
+        name: kea-config-0
+      - configMap:
+          name: ha-test-dhcp4-1-622f7a26b8
+        name: kea-config-1
+  updateStrategy: {}
+status:
+  availableReplicas: 0
+  replicas: 0
+---
+# Service
+metadata:
+  labels:
+    app.kubernetes.io/component: dhcp4
+    app.kubernetes.io/instance: ha-test
+    app.kubernetes.io/managed-by: kea-operator
+    app.kubernetes.io/name: kea
+    app.kubernetes.io/part-of: kea-dhcp
+  name: ha-test-dhcp4-0
+  namespace: default
+  ownerReferences:
+  - apiVersion: kea.openshift.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: KeaDhcp4Server
+    name: ha-test
+    uid: uid-ha-test
+spec:
+  ports:
+  - name: dhcp4
+    port: 8080
+    protocol: TCP
+    targetPort: 8080
+  selector:
+    statefulset.kubernetes.io/pod-name: ha-test-dhcp4-0
+status:
+  loadBalancer: {}
+---
+# Service
+metadata:
+  labels:
+    app.kubernetes.io/component: dhcp4
+    app.kubernetes.io/instance: ha-test
+    app.kubernetes.io/managed-by: kea-operator
+    app.kubernetes.io/name: kea
+    app.kubernetes.io/part-of: kea-dhcp
+  name: ha-test-dhcp4-1
+  namespace: default
+  ownerReferences:
+  - apiVersion: kea.openshift.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: KeaDhcp4Server
+    name: ha-test
+    uid: uid-ha-test
+spec:
+  ports:
+  - name: dhcp4
+    port: 8080
+    protocol: TCP
+    targetPort: 8080
+  selector:
+    statefulset.kubernetes.io/pod-name: ha-test-dhcp4-1
+status:
+  loadBalancer: {}
+---
+# Service
+metadata:
+  labels:
+    app.kubernetes.io/component: dhcp4
+    app.kubernetes.io/instance: ha-test
+    app.kubernetes.io/managed-by: kea-operator
+    app.kubernetes.io/name: kea
+    app.kubernetes.io/part-of: kea-dhcp
+  name: ha-test-dhcp4-hl
+  namespace: default
+  ownerReferences:
+  - apiVersion: kea.openshift.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: KeaDhcp4Server
+    name: ha-test
+    uid: uid-ha-test
+spec:
+  clusterIP: None
+  ports:
+  - name: dhcp4
+    port: 8080
+    protocol: TCP
+    targetPort: 8080
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/component: dhcp4
+    app.kubernetes.io/instance: ha-test
+    app.kubernetes.io/managed-by: kea-operator
+    app.kubernetes.io/name: kea
+    app.kubernetes.io/part-of: kea-dhcp
+status:
+  loadBalancer: {}
+---
+# ConfigMap
+data:
+  kea-dhcp4.conf: |-
+    {
+      "Dhcp4": {
+        "control-socket": {
+          "socket-name": "/var/run/kea/kea-dhcp4-ctrl.sock",
+          "socket-port": 8080,
+          "socket-type": "unix"
+        },
+        "hooks-libraries": [
+          {
+            "library": "/usr/lib/kea/hooks/libdhcp_lease_cmds.so"
+          },
+          {
+            "library": "/usr/lib/kea/hooks/libdhcp_ha.so",
+            "parameters": {
+              "high-availability": [
+                {
+                  "http-dedicated-listener": true,
+                  "http-listener-address": "0.0.0.0",
+                  "http-listener-port": 8080,
+                  "mode": "load-balancing",
+                  "peers": [
+                    {
+                      "name": "server1",
+                      "role": "primary",
+                      "url": "http://ha-test-dhcp4-0.ha-test-dhcp4-hl.default.svc.cluster.local:8080/"
+                    },
+                    {
+                      "name": "server2",
+                      "role": "secondary",
+                      "url": "http://ha-test-dhcp4-1.ha-test-dhcp4-hl.default.svc.cluster.local:8080/"
+                    }
+                  ],
+                  "this-server-name": "server1"
+                }
+              ]
+            }
+          }
+        ],
+        "interfaces-config": {
+          "interfaces": [
+            "eth0"
+          ]
+        },
+        "subnet4": [
+          {
+            "id": 1,
+            "pools": [
+              {
+                "pool": "192.0.2.10 - 192.0.2.100"
+              }
+            ],
+            "subnet": "192.0.2.0/24"
+          }
+        ],
+        "valid-lifetime": 3600
+      }
+    }
+metadata:
+  labels:
+    app.kubernetes.io/component: dhcp4
+    app.kubernetes.io/instance: ha-test
+    app.kubernetes.io/managed-by: kea-operator
+    app.kubernetes.io/name: kea
+    app.kubernetes.io/part-of: kea-dhcp
+    kea.openshift.io/config-revision: 622f7a26b8
+  name: ha-test-dhcp4-0-622f7a26b8
+  namespace: default
+  ownerReferences:
+  - apiVersion: kea.openshift.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: KeaDhcp4Server
+    name: ha-test
+    uid: uid-ha-test
+---
+# ConfigMap
+data:
+  kea-dhcp4.conf: |-
+    {
+      "Dhcp4": {
+        "control-socket": {
+          "socket-name": "/var/run/kea/kea-dhcp4-ctrl.sock",
+          "socket-port": 8080,
+          "socket-type": "unix"
+        },
+        "hooks-libraries": [
+          {
+            "library": "/usr/lib/kea/hooks/libdhcp_lease_cmds.so"
+          },
+          {
+            "library": "/usr/lib/kea/hooks/libdhcp_ha.so",
+            "parameters": {
+              "high-availability": [
+                {
+                  "http-dedicated-listener": true,
+                  "http-listener-address": "0.0.0.0",
+                  "http-listener-port": 8080,
+                  "mode": "load-balancing",
+                  "peers": [
+                    {
+                      "name": "server1",
+                      "role": "primary",
+                      "url": "http://ha-test-dhcp4-0.ha-test-dhcp4-hl.default.svc.cluster.local:8080/"
+                    },
+                    {
+                      "name": "server2",
+                      "role": "secondary",
+                      "url": "http://ha-test-dhcp4-1.ha-test-dhcp4-hl.default.svc.cluster.local:8080/"
+                    }
+                  ],
+                  "this-server-name": "server2"
+                }
+              ]
+            }
+          }
+        ],
+        "interfaces-config": {
+          "interfaces": [
+            "eth0"
+          ]
+        },
+        "subnet4": [
+          {
+            "id": 1,
+            "pools": [
+              {
+                "pool": "192.0.2.10 - 192.0.2.100"
+              }
+            ],
+            "subnet": "192.0.2.0/24"
+          }
+        ],
+        "valid-lifetime": 3600
+      }
+    }
+metadata:
+  labels:
+    app.kubernetes.io/component: dhcp4
+    app.kubernetes.io/instance: ha-test
+    app.kubernetes.io/managed-by: kea-operator
+    app.kubernetes.io/name: kea
+    app.kubernetes.io/part-of: kea-dhcp
+    kea.openshift.io/config-revision: 622f7a26b8
+  name: ha-test-dhcp4-1-622f7a26b8
+  namespace: default
+  ownerReferences:
+  - apiVersion: kea.openshift.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: KeaDhcp4Server
+    name: ha-test
+    uid: uid-ha-test

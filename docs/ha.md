@@ -47,7 +47,7 @@ The operator handles:
 - **Per-ordinal ConfigMaps** — each pod gets a config with its own `this-server-name`
 - **Init container** — selects the correct config based on pod ordinal and resolves DNS hostnames to IPs in peer URLs
 - **Headless Service** — provides stable DNS names (`pod-0.svc-hl.ns.svc.cluster.local`)
-- **Dedicated HTTP listener** — when using HTTP control socket, the HA hook binds on `0.0.0.0` for peer communication while the control socket stays on `127.0.0.1`
+- **HA listener** — Kea binds the HA hook's listener to this server's peer URL, which the init container points at the pod IP. Its port is `high-availability.http-listener-port` or, when that is unset, `control-socket.socket-port`. An HTTP control socket on the same port must stay on loopback (Kea's default, `127.0.0.1`); to reach it from outside the pod, give the HA listener its own port (see [HA Listener Port and HTTP Control Sockets](crds.md#ha-listener-port-and-http-control-sockets))
 - **Hook injection** — `libdhcp_lease_cmds.so` and `libdhcp_ha.so` are automatically added
 - **Pod anti-affinity** — HA pods are automatically spread across different nodes using preferred pod anti-affinity on `kubernetes.io/hostname`, ensuring primary and secondary peers don't share the same node (soft constraint — won't block scheduling if only one node is available)
 - **Static peer addresses** — optionally assign fixed IP addresses to each peer on the NAD interface via the `address` field on each peer
@@ -808,12 +808,22 @@ Load-balancing mode requires `primary` and `secondary` roles. The `standby` role
 
 ### `bind: Address in use` on port 8000
 
-Both the control socket and the HA hook are trying to bind on the same address/port. The operator auto-injects `http-dedicated-listener` to avoid this, but only when `control-socket.socket-type` is `http`. Verify your CR has:
+The control socket and the HA listener are trying to bind the same address
+and port. Kea binds the HA listener to this server's peer URL (the pod IP)
+on `high-availability.http-listener-port`, or on `control-socket.socket-port`
+when that is unset. An HTTP control socket on that port collides on
+`0.0.0.0`, `::` or the pod IP. The operator reports those cases as
+`ConfigurationValid=False` before deploying them; a pod can still hit this
+with peer URLs or addresses set by hand. Either leave `socket-address` unset
+(loopback), or give the HA listener its own port:
 
 ```yaml
 control-socket:
   socket-type: http
-  socket-port: 8000
+  socket-address: 0.0.0.0
+  socket-port: 8001
+high-availability:
+  http-listener-port: 8000
 ```
 
 ### Kea pod has no IPv4 on the NAD interface

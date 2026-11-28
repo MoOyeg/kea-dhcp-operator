@@ -216,8 +216,10 @@ spec:
                 properties:
                   socket-address:
                     description: |-
-                      HTTP socket bind address (for http type). Defaults to "127.0.0.1".
-                      Set to "0.0.0.0" for HA peer communication.
+                      HTTP socket bind address (for http type). Defaults to "127.0.0.1",
+                      which only processes in the pod can reach. Set "0.0.0.0" for clients
+                      outside the pod; on an HA server, also set
+                      high-availability.http-listener-port. HA peers don't use this socket.
                     type: string
                   socket-name:
                     description: UNIX socket file path (for unix type).
@@ -340,6 +342,19 @@ spec:
                     default: 10000
                     description: Heartbeat interval in milliseconds.
                     format: int32
+                    type: integer
+                  http-listener-port:
+                    description: |-
+                      Port of the HA hook's listener, which the peers connect to. Kea binds
+                      the listener to this server's peer URL, so the operator puts this port
+                      in the peer URLs it fills in and in the HA Services; peer URLs you set
+                      must use it too. When unset, control-socket.socket-port is used, as
+                      before this field existed, and otherwise 8000. Set it when the daemon
+                      serves an HTTP control-socket on a wildcard or the pod's address: that
+                      socket and the HA listener cannot share a port.
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
                     type: integer
                   max-ack-delay:
                     default: 10000

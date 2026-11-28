@@ -212,7 +212,7 @@ var _ = Describe("KeaControlAgent upgrade from v0.0.36", Ordered, func() {
 
 		By("switching the socket to UNIX: reconciliation resumes and Deprecated stays")
 		Expect(k8sClient.Get(ctx, key, agent)).To(Succeed())
-		agent.Spec.ControlSockets.D2 = &keav1alpha1.ControlSocket{SocketType: "unix", SocketName: "/var/run/kea/kea-ddns-ctrl-socket"}
+		agent.Spec.ControlSockets.D2 = &keav1alpha1.ControlSocket{SocketType: socketTypeUnix, SocketName: "/var/run/kea/kea-ddns-ctrl-socket"}
 		Expect(k8sClient.Update(ctx, agent)).To(Succeed())
 		reconcileN(2)
 		expectStatus(condTrue, "ConfigRendered", keav1alpha1.PhaseProgressing)

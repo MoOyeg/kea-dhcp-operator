@@ -91,7 +91,8 @@ MultiNetworkPolicy instead, if that is enabled and a policy selects the NAD.
 Either way, check enforcement on the path your DHCP traffic actually takes:
 a client still gets a lease once the policy is in place.
 Example for a `KeaDhcp4Server` named `dhcp4-example` in `kea-system`, with
-the control socket on port 8001 and the Stork agent enabled:
+the control socket on port 8001, the HA listener on 8000 and the Stork agent
+enabled:
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -116,6 +117,15 @@ spec:
       podSelector:
         matchLabels:
           kea-api-client: "true"
+  # HA servers only: the peers' listener (http-listener-port, 8000 here),
+  # from the other pods of the same server.
+  - ports:
+    - {protocol: TCP, port: 8000}
+    from:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/instance: dhcp4-example
+          app.kubernetes.io/component: dhcp4
   # Stork agent: the Stork server (KeaStorkServer) in this namespace.
   - ports:
     - {protocol: TCP, port: 8080}
@@ -140,7 +150,8 @@ spec:
 The `namespaceSelector` and `podSelector` sit in one `from` entry, so a
 client must match both. Check the policy from both sides before you rely on
 it: a request from an allowed client gets a Kea response, one from any other
-pod times out, and DHCP clients still get leases.
+pod times out, DHCP clients still get leases, and an HA pair still reports
+`load-balancing`.
 
 ```bash
 # allowed: a pod labelled kea-api-client=true in netops
@@ -418,7 +429,7 @@ HA is configured via the `high-availability` field on KeaDhcp4Server (DHCPv6 HA 
 4. Creates a **headless Service** for stable per-pod DNS names
 5. Creates **per-ordinal ConfigMaps** with each pod's `this-server-name` set correctly
 6. Runs an **init container** that selects the right ConfigMap based on pod ordinal and resolves peer DNS hostnames to IP addresses (Kea requires numeric IPs in peer URLs)
-7. When the control socket is `http`, auto-injects a **dedicated HTTP listener** (`http-dedicated-listener`) in the HA hook so that peer communication binds on `0.0.0.0` while the control socket stays on `127.0.0.1`
+7. Fills in peer URLs with the HA listener's port (see [HA Listener Port and HTTP Control Sockets](#ha-listener-port-and-http-control-sockets)); Kea binds the HA listener to this server's peer URL, which the init container points at the pod IP
 8. Injects **pod anti-affinity** so primary and secondary pods are scheduled on different nodes (preferred/soft constraint)
 9. Supports **static peer addresses** — use the `address` field on each peer to assign fixed IPs on the NAD interface (must be in the subnet but outside the DHCP pool)
 
@@ -584,6 +595,45 @@ The naming components are:
 | `peers[]` | (required) | At least 2 peers (see below) |
 | `tls` | — | TLS configuration for peer communication |
 | `multi-threading` | — | HA-specific multi-threading settings |
+| `http-listener-port` | `control-socket.socket-port`, else `8000` | Port of the HA listener: used in auto-generated peer URLs and the HA Services; peer URLs you set must use it (see below) |
+
+### HA Listener Port and HTTP Control Sockets
+
+Kea's HA hook listens for peer traffic on **this server's peer URL**: the
+init container replaces the URL's host with the pod IP, and Kea binds that
+address and port. (Kea 3.0.2 ignores the `http-listener-address` and
+`http-listener-port` keys the operator also renders.) Peers reach each other
+through the per-pod Services, whose `port` and `targetPort` are the same
+port. The operator picks it from `high-availability.http-listener-port`,
+else from `control-socket.socket-port` (the only choice before
+`http-listener-port` existed, so existing servers keep their port and their
+pods), else `8000`.
+
+An HTTP `control-socket` on the same port works on a loopback
+`socket-address` (Kea's default, `127.0.0.1`), where only processes in the
+pod, such as the Stork agent, can reach it, and on the address of another
+interface, such as a NAD. It collides with the HA listener on a wildcard
+(`0.0.0.0`, `::`) or on the pod's own address. To reach the control socket
+through the operator's Service, listen on `0.0.0.0` and give the HA listener
+its own port:
+
+```yaml
+  control-socket:
+    socket-type: http
+    socket-address: 0.0.0.0   # the operator's <name>-dhcp4 Service reaches it
+    socket-port: 8001
+  high-availability:
+    http-listener-port: 8000
+```
+
+The operator refuses a colliding combination (`ConfigurationValid=False`,
+`RenderError`, naming `http-listener-port`) instead of deploying a pod that
+fails with `Address in use`; setting the field clears it. The rule matches
+what `kea-dhcp4` 3.0.2 does for each of these addresses, including HTTPS
+sockets, which the CRD does not offer yet. The control socket accepts every
+Kea command and the CRDs don't expose its authentication; restrict the
+Service with a NetworkPolicy, and on HA servers keep the peers' port open
+between them (see [HTTP control socket and its Service](#http-control-socket-and-its-service)).
 
 ### Peer Fields
 
