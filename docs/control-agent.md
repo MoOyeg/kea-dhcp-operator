@@ -24,14 +24,15 @@ will drop the resource in a future release.
   but that image does not exist: ISC publishes no Control Agent image. A
   `KeaControlAgent` without `spec.container.image` therefore never started.
   Now the operator does not deploy such an object. It sets
-  `ConfigurationValid=False` with reason `ImageRequired` and the phase to
-  `Error`, emits a Warning event, and leaves any existing workload as it
-  is. This applies to objects stored before the upgrade and to new ones.
+  `ConfigurationValid=False` with reason `ImageRequired`, `Ready=False` with
+  reason `ConfigurationInvalid`, and the phase to `Error`, emits a Warning
+  event, and leaves any existing workload as it is. This applies to objects stored before the upgrade and to new ones.
 - **Control sockets must be UNIX.** `control-sockets.{dhcp4,dhcp6,d2}` must
   use `socket-type: unix`. Kea's Control Agent only reaches daemons over UNIX
   sockets and rejects `socket-port`. An object with another socket type is
   not deployed either: `ConfigurationValid=False` with reason
-  `UnsupportedControlSocket`, and a Warning event.
+  `UnsupportedControlSocket`, `Ready=False` with reason
+  `ConfigurationInvalid`, and a Warning event.
 - **Warnings repeat only when the cause changes.** The `ImageRequired`,
   `UnsupportedControlSocket` and `ControlAgentRemovedUpstream` warnings are
   sent when the problem appears or changes, and are suppressed while it stays

@@ -46,8 +46,8 @@ func TestCtrlAgentThatCannotRunIsReported(t *testing.T) {
 		name, reason string
 		spec         keav1alpha1.KeaControlAgentSpec
 	}{
-		{"no image", "ImageRequired", keav1alpha1.KeaControlAgentSpec{}},
-		{"HTTP socket", "UnsupportedControlSocket", keav1alpha1.KeaControlAgentSpec{
+		{"no image", reasonImageRequired, keav1alpha1.KeaControlAgentSpec{}},
+		{"HTTP socket", reasonUnsupportedSocket, keav1alpha1.KeaControlAgentSpec{
 			Container: keav1alpha1.ContainerConfig{Image: testCtrlAgentImage},
 			ControlSockets: &keav1alpha1.AgentControlSockets{
 				D2: &keav1alpha1.ControlSocket{SocketType: testSocketTypeHTTP, SocketPort: &port},

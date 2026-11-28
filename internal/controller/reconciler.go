@@ -196,6 +196,25 @@ func setCondition(conditions *[]keav1alpha1.ConditionStatus, condType, status, r
 	})
 }
 
+// reasonConfigurationInvalid is the Ready reason while ConfigurationValid is
+// False.
+const reasonConfigurationInvalid = "ConfigurationInvalid"
+
+// markConfigInvalid records a spec that cannot be rendered or run:
+// ConfigurationValid=False with the given reason, and Ready=False with reason
+// ConfigurationInvalid, so that monitoring reading Ready does not report the
+// resource as healthy. Pods from an earlier configuration may keep running;
+// Ready describes the resource against its current spec. Every early stop on
+// an invalid spec goes through here (TestConfigInvalidAlwaysClearsReady
+// enforces it). The next reconcile of a valid spec sets Ready from the
+// workload again.
+func markConfigInvalid(conditions *[]keav1alpha1.ConditionStatus, reason, message string) {
+	setCondition(conditions, keav1alpha1.ConditionTypeConfigValid, string(metav1.ConditionFalse), reason, message)
+	setCondition(conditions, keav1alpha1.ConditionTypeReady, string(metav1.ConditionFalse), reasonConfigurationInvalid,
+		"The configuration is invalid ("+reason+"); see the ConfigurationValid condition. "+
+			"Pods from an earlier configuration may still be running.")
+}
+
 // findCondition returns the condition of the given type, or nil.
 func findCondition(conditions []keav1alpha1.ConditionStatus, condType string) *keav1alpha1.ConditionStatus {
 	for i := range conditions {
