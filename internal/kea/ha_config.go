@@ -19,6 +19,8 @@ package kea
 import (
 	"fmt"
 	"net"
+	"net/url"
+	"strconv"
 
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
 )
@@ -27,16 +29,18 @@ import (
 // the port Kea uses for an HTTP control socket without socket-port.
 const DefaultHAListenerPort int32 = 8000
 
-const socketTypeHTTP = "http"
+const socketTypeUnix = "unix"
 
-// HAListenerPort returns the port of the HA hook's dedicated HTTP listener
-// and whether the rendered configuration must set it. If it need not, Kea
-// takes the port from this server's peer URL, which the operator fills in
-// with the same port.
+// HAListenerPort returns the HA listener's port: the port the operator puts
+// in the peer URLs it fills in and in the HA Services. Kea binds the HA
+// hook's listener to this server's peer URL (host and port); the
+// http-listener-* keys the renderer adds are ignored by Kea 3.0.2 (checked by
+// TestHAControlSocketCollisionMatchesKea's fixtures) and are kept only so
+// that existing servers render the same configuration. The second result says
+// whether those keys are rendered.
 //
 // high-availability.http-listener-port wins. Without it, control-socket's
-// socket-port is used, as before that field existed, so existing servers keep
-// their rendered configuration and their Services.
+// socket-port is used, as before that field existed, else 8000.
 func HAListenerPort(ha *keav1alpha1.HAConfig, cs *keav1alpha1.ControlSocket) (int32, bool) {
 	if ha != nil && ha.HTTPListenerPort != nil {
 		return *ha.HTTPListenerPort, true
@@ -47,35 +51,94 @@ func HAListenerPort(ha *keav1alpha1.HAConfig, cs *keav1alpha1.ControlSocket) (in
 	return DefaultHAListenerPort, false
 }
 
-// checkHAListenerPort rejects an HA server whose HTTP control socket would
-// bind the HA listener's port on an address the listener also covers. The HA
-// listener binds 0.0.0.0 (or the pod address), so an HTTP control socket on
-// the same port only coexists with it on a loopback address, Kea's default
-// (127.0.0.1). Kea 3.0.2 otherwise fails to start with "CmdHttpListener::run
-// failed: unable to setup TCP acceptor ... Address in use".
-func checkHAListenerPort(ha *keav1alpha1.HAConfig, cs *keav1alpha1.ControlSocket) error {
-	if ha == nil || cs == nil || cs.SocketType != socketTypeHTTP || isLoopback(cs.SocketAddress) {
+// checkHAListeners validates the HA listener against the peer URLs and the
+// control socket. thisServer is the peer whose listener this configuration
+// starts ("" when unknown: every peer is checked).
+//
+// A TCP control socket (any type but unix) cannot share the port of the HA
+// listener on an overlapping address. Kea binds the HA listener to this
+// server's URL host, which the init container replaces with the pod IP, so
+// the control socket collides when it listens on a wildcard address (0.0.0.0
+// covers IPv4 hosts and DNS names, :: covers every host) or on that same
+// host. Loopback and other interface addresses, such as a NAD address, do
+// not collide. Kea 3.0.2 fails to start on a collision with
+// "CmdHttpListener::run failed: unable to setup TCP acceptor ... Address in use".
+func checkHAListeners(ha *keav1alpha1.HAConfig, cs *keav1alpha1.ControlSocket, thisServer string) error {
+	if ha == nil {
 		return nil
 	}
-	csPort := DefaultHAListenerPort
-	if cs.SocketPort != nil {
-		csPort = *cs.SocketPort
-	}
-	if haPort, _ := HAListenerPort(ha, cs); haPort == csPort {
-		return fmt.Errorf("the HTTP control-socket (socket-address %s) and the HA listener both use port %d; "+
-			"set high-availability.http-listener-port to a different port", cs.SocketAddress, csPort)
+	defaultPort, _ := HAListenerPort(ha, cs)
+	for _, peer := range ha.Peers {
+		host, port, err := peerEndpoint(peer.URL, defaultPort)
+		if err != nil {
+			return fmt.Errorf("high-availability peer %q: %w", peer.Name, err)
+		}
+		if ha.HTTPListenerPort != nil && peer.URL != "" && port != *ha.HTTPListenerPort {
+			return fmt.Errorf("high-availability peer %q: URL port %d differs from http-listener-port %d; "+
+				"Kea listens on the URL's port", peer.Name, port, *ha.HTTPListenerPort)
+		}
+		if thisServer != "" && peer.Name != thisServer {
+			continue
+		}
+		if cs == nil || cs.SocketType == socketTypeUnix {
+			continue
+		}
+		csPort := DefaultHAListenerPort
+		if cs.SocketPort != nil {
+			csPort = *cs.SocketPort
+		}
+		if csPort == port && addressOverlaps(cs.SocketAddress, host) {
+			return fmt.Errorf("the %s control-socket (socket-address %q) and the HA listener of peer %q "+
+				"both bind port %d; set high-availability.http-listener-port to a different port, "+
+				"or keep the control socket on loopback", cs.SocketType, cs.SocketAddress, peer.Name, port)
+		}
 	}
 	return nil
 }
 
-// isLoopback reports whether a control-socket address is a loopback address.
-// An empty address is Kea's default, 127.0.0.1.
-func isLoopback(addr string) bool {
+// peerEndpoint returns a peer URL's host and port. An empty URL is filled in
+// by the operator with a DNS name and defaultPort.
+func peerEndpoint(rawURL string, defaultPort int32) (string, int32, error) {
+	if rawURL == "" {
+		return "", defaultPort, nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return "", 0, fmt.Errorf("invalid URL %q", rawURL)
+	}
+	if u.Port() == "" {
+		if u.Scheme == "https" {
+			return u.Hostname(), 443, nil
+		}
+		return u.Hostname(), 80, nil
+	}
+	p, err := strconv.ParseInt(u.Port(), 10, 32)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid port in URL %q", rawURL)
+	}
+	return u.Hostname(), int32(p), nil
+}
+
+// addressOverlaps reports whether a control socket on addr would bind an
+// address the HA listener on host (an IP, a DNS name, or "" for the name the
+// operator fills in) also binds. An empty addr is Kea's default, 127.0.0.1.
+func addressOverlaps(addr, host string) bool {
 	if addr == "" {
-		return true
+		return false
 	}
 	ip := net.ParseIP(addr)
-	return ip != nil && ip.IsLoopback()
+	if ip == nil || ip.IsLoopback() {
+		return false
+	}
+	hostIP := net.ParseIP(host) // nil for a DNS name: the pod's IP, unknown here
+	switch {
+	case ip.Equal(net.IPv6unspecified):
+		return true
+	case ip.Equal(net.IPv4zero):
+		return hostIP == nil || hostIP.To4() != nil
+	default:
+		return hostIP != nil && hostIP.Equal(ip)
+	}
 }
 
 const (

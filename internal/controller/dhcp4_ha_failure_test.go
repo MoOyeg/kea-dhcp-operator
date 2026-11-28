@@ -199,7 +199,7 @@ func TestDhcp4HAInvalidSpecFailsBeforeAnyWrite(t *testing.T) {
 
 	port := int32(8000)
 	sharedPort := haDhcp4Server(2)
-	sharedPort.Spec.ControlSocket = &keav1alpha1.ControlSocket{SocketType: testSocketTypeHTTP, SocketAddress: "0.0.0.0", SocketPort: &port}
+	sharedPort.Spec.ControlSocket = &keav1alpha1.ControlSocket{SocketType: testSocketTypeHTTP, SocketAddress: testListenAny4, SocketPort: &port}
 
 	tests := []struct {
 		name    string

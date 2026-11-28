@@ -74,12 +74,12 @@ spend effort keeping it.
 
 > **On HA servers, set `high-availability.http-listener-port`.** Without
 > it, the operator uses `control-socket.socket-port` as the HA listener's
-> port too, as it always has. That works only with a loopback
-> `socket-address` (Kea's default), which leaves the control socket reachable
-> from inside the pod only. To serve API clients outside the pod, listen on
-> another address and give the HA listener its own port; see
+> port too, as it always has. That works with a loopback `socket-address`
+> (Kea's default), which leaves the control socket reachable from inside the
+> pod only. To serve API clients through the operator's Service, listen on
+> `0.0.0.0` and give the HA listener its own port; see
 > [HA Listener Port and HTTP Control Sockets](crds.md#ha-listener-port-and-http-control-sockets).
-> The operator rejects the colliding combination instead of letting
+> The operator refuses the colliding combination instead of letting
 > `kea-dhcp4` fail to start.
 
 Configure an HTTP control socket on the daemon itself:
@@ -111,7 +111,7 @@ API clients change in two ways:
 | **HA peer traffic** | Doesn't use the Control Agent. The HA hook runs its own dedicated HTTP listener on each daemon, and peers connect to each other through the StatefulSet's headless Service. |
 | **Stork** | Doesn't use the Control Agent. The `stork-agent` sidecar runs inside each daemon pod. The e2e Stork test passes with no Control Agent deployed. |
 | **Probes** | The operator defines no probes on Kea daemon containers, so nothing to migrate. |
-| **HTTP control socket on an HA server** | Set `high-availability.http-listener-port` to a port other than the control socket's. Checked with two `kea-dhcp4` 3.0.2 peers: control socket on `0.0.0.0:8001`, HA listener on `8100`, both reach `load-balancing` and the control socket answers from the other container. Without the field, the control socket shares the HA port and must stay on loopback (pod-local clients only); on another address the operator reports `ConfigurationValid=False`, because `kea-dhcp4` would fail with `Address in use`. |
+| **HTTP control socket on an HA server** | Set `high-availability.http-listener-port` to a port other than the control socket's. Checked with two `kea-dhcp4` 3.0.2 peers in containers: control socket on `0.0.0.0:8001`, HA listener on `8100`; both reach `load-balancing`, and the control socket answers from the other container. Not yet checked on a cluster through the operator's Services. Without the field, the control socket shares the HA port and must stay on loopback (pod-local clients only); on a wildcard or the pod's address the operator reports `ConfigurationValid=False`, because `kea-dhcp4` would fail with `Address in use`. |
 | **Service for the control port** | For `KeaDhcp4Server` and `KeaDhcp6Server` with an HTTP control socket, the operator creates a ClusterIP Service `<name>-dhcp4` / `<name>-dhcp6` on `socket-port`, reachable from every namespace unless a NetworkPolicy says otherwise. For `KeaDhcpDdns` it creates none; add your own if clients outside the pod need the endpoint. |
 | **Authentication and TLS** | Kea 3.0 supports both on daemon HTTP control sockets, but the CRDs don't expose those fields yet. An HTTP control socket accepts every Kea command, including configuration changes, so until they do: bind to `127.0.0.1` (the Service then reaches nothing, and only processes in the pod, such as the Stork agent, can connect), or restrict the Service's port to your API clients with a NetworkPolicy. [HTTP control socket and its Service](crds.md#http-control-socket-and-its-service) has an example that keeps HA and Stork traffic working, and the checks to run: an allowed request answered, another denied. |
 | **Your API clients** | Point them at the daemon endpoints (see above) and test every command they send. |

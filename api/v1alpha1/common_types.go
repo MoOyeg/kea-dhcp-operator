@@ -433,8 +433,10 @@ type ControlSocket struct {
 	// +optional
 	SocketPort *int32 `json:"socket-port,omitempty"`
 
-	// HTTP socket bind address (for http type). Defaults to "127.0.0.1".
-	// Set to "0.0.0.0" for HA peer communication.
+	// HTTP socket bind address (for http type). Defaults to "127.0.0.1",
+	// which only processes in the pod can reach. Set "0.0.0.0" for clients
+	// outside the pod; on an HA server, also set
+	// high-availability.http-listener-port. HA peers don't use this socket.
 	// +optional
 	SocketAddress string `json:"socket-address,omitempty"`
 }

@@ -283,6 +283,7 @@ func (r *KeaControlAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 const (
+	socketTypeUnix               = "unix"
 	reasonControlAgentDeprecated = "ControlAgentRemovedUpstream"
 	ctrlAgentDeprecatedMessage   = "ISC deprecated the Kea Control Agent in Kea 3.0 and removed it in Kea 3.2; " +
 		"configure an HTTP control-socket on each daemon instead (see docs/control-agent.md)"
@@ -321,7 +322,7 @@ func ctrlAgentSpecProblem(spec *keav1alpha1.KeaControlAgentSpec) (reason, messag
 	if s := spec.ControlSockets; s != nil {
 		for i, cs := range []*keav1alpha1.ControlSocket{s.Dhcp4, s.Dhcp6, s.D2} {
 			field := [...]string{"control-sockets.dhcp4", "control-sockets.dhcp6", "control-sockets.d2"}[i]
-			if cs != nil && cs.SocketType != "unix" {
+			if cs != nil && cs.SocketType != socketTypeUnix {
 				return "UnsupportedControlSocket", fmt.Sprintf("%s: the Kea Control Agent only reaches daemons over "+
 					"UNIX sockets (socket-type %q); for HTTP configure the daemon's own control-socket (see docs/control-agent.md)", field, cs.SocketType)
 			}

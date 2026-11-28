@@ -129,7 +129,11 @@ func (r *Dhcp4ConfigRenderer) renderJSONInternal(serverNameOverride string) ([]b
 	hooks := renderHooksLibraries(s.HooksLibraries)
 	hooks = appendDBHooks(hooks, s.LeaseDatabase, s.HostsDatabase, s.HostsDatabases)
 	if s.HighAvailability != nil {
-		if err := checkHAListenerPort(s.HighAvailability, s.ControlSocket); err != nil {
+		thisServer := s.HighAvailability.ThisServerName
+		if serverNameOverride != "" {
+			thisServer = serverNameOverride
+		}
+		if err := checkHAListeners(s.HighAvailability, s.ControlSocket, thisServer); err != nil {
 			return nil, err
 		}
 		var haPort int32 // 0: Kea takes the port from this server's peer URL

@@ -32,51 +32,202 @@ import (
 
 func TestHAListenerPort(t *testing.T) {
 	p := func(v int32) *int32 { return &v }
-	ha := func(port *int32) *keav1alpha1.HAConfig { return &keav1alpha1.HAConfig{HTTPListenerPort: port} }
-	unix := func(port *int32) *keav1alpha1.ControlSocket {
-		return &keav1alpha1.ControlSocket{SocketType: testSocketTypeUnix, SocketName: testCtrlSocket4, SocketPort: port}
-	}
-	http := func(port *int32) *keav1alpha1.ControlSocket {
-		return &keav1alpha1.ControlSocket{SocketType: testSocketTypeHTTP, SocketPort: port}
-	}
-	any4 := func(port *int32) *keav1alpha1.ControlSocket {
-		return &keav1alpha1.ControlSocket{SocketType: testSocketTypeHTTP, SocketAddress: listenAnyIP4, SocketPort: port}
-	}
 	cases := []struct {
 		name     string
-		ha       *keav1alpha1.HAConfig
+		listener *int32
 		cs       *keav1alpha1.ControlSocket
 		port     int32
 		explicit bool
-		conflict bool
 	}{
-		{"nothing set", ha(nil), nil, 8000, false, false},
-		{"UNIX socket without port", ha(nil), unix(nil), 8000, false, false},
-		{"socket-port keeps choosing it (UNIX)", ha(nil), unix(p(8080)), 8080, true, false},
-		{"socket-port keeps choosing it (HTTP, loopback)", ha(nil), http(p(8000)), 8000, true, false},
-		{"http-listener-port wins over socket-port", ha(p(8100)), unix(p(8080)), 8100, true, false},
-		{"HTTP socket without port, loopback", ha(nil), http(nil), 8000, false, false},
-		{"HTTP socket on 0.0.0.0 and the same port", ha(nil), any4(p(8001)), 8001, true, true},
-		{"HTTP socket on 0.0.0.0 without port (Kea: 8000)", ha(nil), any4(nil), 8000, false, true},
-		{"HTTP socket on the pod address and the same port", ha(nil), &keav1alpha1.ControlSocket{
-			SocketType: testSocketTypeHTTP, SocketAddress: "10.128.0.5", SocketPort: p(8000)}, 8000, true, true},
-		{"HTTP socket on 0.0.0.0 and http-listener-port apart", ha(p(8100)), any4(p(8001)), 8100, true, false},
-		{"HTTP socket on 0.0.0.0 and http-listener-port equal", ha(p(8001)), any4(p(8001)), 8001, true, true},
-		{"HTTP socket on ::1 and the same port", ha(nil), &keav1alpha1.ControlSocket{
-			SocketType: testSocketTypeHTTP, SocketAddress: "::1", SocketPort: p(8000)}, 8000, true, false},
+		{"nothing set", nil, nil, 8000, false},
+		{"UNIX socket without port", nil, &keav1alpha1.ControlSocket{SocketType: testSocketTypeUnix}, 8000, false},
+		{"socket-port keeps choosing it (UNIX)", nil, &keav1alpha1.ControlSocket{SocketType: testSocketTypeUnix, SocketPort: p(8080)}, 8080, true},
+		{"socket-port keeps choosing it (HTTP)", nil, &keav1alpha1.ControlSocket{SocketType: testSocketTypeHTTP, SocketPort: p(8000)}, 8000, true},
+		{"http-listener-port wins", p(8100), &keav1alpha1.ControlSocket{SocketType: testSocketTypeHTTP, SocketPort: p(8001)}, 8100, true},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			port, explicit := HAListenerPort(tc.ha, tc.cs)
-			if port != tc.port || explicit != tc.explicit {
-				t.Errorf("HAListenerPort = %d, %v; want %d, %v", port, explicit, tc.port, tc.explicit)
+		port, explicit := HAListenerPort(&keav1alpha1.HAConfig{HTTPListenerPort: tc.listener}, tc.cs)
+		if port != tc.port || explicit != tc.explicit {
+			t.Errorf("%s: HAListenerPort = %d, %v; want %d, %v", tc.name, port, explicit, tc.port, tc.explicit)
+		}
+	}
+}
+
+// collisionCase is one control socket next to the HA listener of server1,
+// whose peer URL is http://<podIP>:8000/ unless url says otherwise. "{pod}"
+// and "{nad}" in address stand for the pod's address and a second interface's.
+type collisionCase struct {
+	name, socketType, address string
+	port                      *int32
+	listener                  *int32
+	url                       string
+	conflict                  bool
+}
+
+func collisionCases() []collisionCase {
+	p := func(v int32) *int32 { return &v }
+	return []collisionCase{
+		{name: "default address", socketType: testSocketTypeHTTP, port: p(8000)},
+		{name: "127.0.0.1", socketType: testSocketTypeHTTP, address: testLoopbackIP, port: p(8000)},
+		{name: "127.0.0.2", socketType: testSocketTypeHTTP, address: "127.0.0.2", port: p(8000)},
+		{name: "::1", socketType: testSocketTypeHTTP, address: "::1", port: p(8000)},
+		{name: "0.0.0.0", socketType: testSocketTypeHTTP, address: listenAnyIP4, port: p(8000), conflict: true},
+		{name: ":: (dual stack)", socketType: testSocketTypeHTTP, address: "::", port: p(8000), conflict: true},
+		{name: "pod address", socketType: testSocketTypeHTTP, address: "{pod}", port: p(8000), conflict: true},
+		{name: "second interface (NAD) address", socketType: testSocketTypeHTTP, address: "{nad}", port: p(8000)},
+		{name: "0.0.0.0 without socket-port (Kea: 8000)", socketType: testSocketTypeHTTP, address: listenAnyIP4, conflict: true},
+		{name: "0.0.0.0 on another port", socketType: testSocketTypeHTTP, address: listenAnyIP4, port: p(8001), url: ":8000"},
+		{name: "0.0.0.0, http-listener-port apart", socketType: testSocketTypeHTTP, address: listenAnyIP4, port: p(8001), listener: p(8100), url: ":8100"},
+		{name: "UNIX socket", socketType: testSocketTypeUnix, port: p(8000)},
+	}
+}
+
+// spec returns the control socket and HA configuration of a case, for a pod
+// at podIP with a second interface at nadIP.
+func (c collisionCase) spec(podIP, nadIP string) (*keav1alpha1.ControlSocket, *keav1alpha1.HAConfig) {
+	addr := strings.NewReplacer("{pod}", podIP, "{nad}", nadIP).Replace(c.address)
+	cs := &keav1alpha1.ControlSocket{SocketType: c.socketType, SocketAddress: addr, SocketPort: c.port}
+	if c.socketType == testSocketTypeUnix {
+		cs = &keav1alpha1.ControlSocket{SocketType: c.socketType, SocketName: testCtrlSocket4, SocketPort: c.port}
+	}
+	port := ":8000"
+	if c.url != "" {
+		port = c.url
+	}
+	ha := &keav1alpha1.HAConfig{ThisServerName: testServerName1, Mode: testHAModeLB, HTTPListenerPort: c.listener,
+		Peers: []keav1alpha1.HAPeer{
+			{Name: testServerName1, URL: "http://" + podIP + port + "/", Role: testRolePrimary},
+			{Name: testServerName2, URL: "http://192.0.2.200" + port + "/", Role: testRoleSecondary},
+		}}
+	return cs, ha
+}
+
+func TestHAControlSocketCollisionRule(t *testing.T) {
+	for _, c := range collisionCases() {
+		cs, ha := c.spec("10.128.0.5", "192.168.50.5")
+		err := checkHAListeners(ha, cs, testServerName1)
+		if (err != nil) != c.conflict {
+			t.Errorf("%s: checkHAListeners = %v, want conflict %v", c.name, err, c.conflict)
+		}
+		if err != nil && !strings.Contains(err.Error(), "http-listener-port") {
+			t.Errorf("%s: error %q does not name the field to set", c.name, err)
+		}
+	}
+
+	p := func(v int32) *int32 { return &v }
+	extra := []struct {
+		name     string
+		cs       *keav1alpha1.ControlSocket
+		ha       *keav1alpha1.HAConfig
+		thisSrv  string
+		conflict bool
+	}{
+		{"any TCP socket type is checked (https once the CRD allows it)",
+			&keav1alpha1.ControlSocket{SocketType: "https", SocketAddress: listenAnyIP4, SocketPort: p(8000)},
+			&keav1alpha1.HAConfig{Peers: []keav1alpha1.HAPeer{{Name: testServerName1}}}, testServerName1, true},
+		{"0.0.0.0 and an IPv6 peer URL do not overlap",
+			&keav1alpha1.ControlSocket{SocketType: testSocketTypeHTTP, SocketAddress: listenAnyIP4, SocketPort: p(8000)},
+			&keav1alpha1.HAConfig{Peers: []keav1alpha1.HAPeer{{Name: testServerName1, URL: "http://[fd00::5]:8000/"}}}, testServerName1, false},
+		{"only this server's listener counts",
+			&keav1alpha1.ControlSocket{SocketType: testSocketTypeHTTP, SocketAddress: "10.128.0.6", SocketPort: p(8000)},
+			&keav1alpha1.HAConfig{Peers: []keav1alpha1.HAPeer{
+				{Name: testServerName1, URL: "http://10.128.0.5:8000/"}, {Name: testServerName2, URL: "http://10.128.0.6:8000/"}}},
+			testServerName1, false},
+		{"unknown this server: every peer is checked",
+			&keav1alpha1.ControlSocket{SocketType: testSocketTypeHTTP, SocketAddress: "10.128.0.6", SocketPort: p(8000)},
+			&keav1alpha1.HAConfig{Peers: []keav1alpha1.HAPeer{
+				{Name: testServerName1, URL: "http://10.128.0.5:8000/"}, {Name: testServerName2, URL: "http://10.128.0.6:8000/"}}},
+			"", true},
+		{"http-listener-port must match explicit peer URLs",
+			nil, &keav1alpha1.HAConfig{HTTPListenerPort: p(8100), Peers: []keav1alpha1.HAPeer{{Name: testServerName1, URL: "http://a:8000/"}}},
+			testServerName1, true},
+	}
+	for _, tc := range extra {
+		if err := checkHAListeners(tc.ha, tc.cs, tc.thisSrv); (err != nil) != tc.conflict {
+			t.Errorf("%s: checkHAListeners = %v, want error %v", tc.name, err, tc.conflict)
+		}
+	}
+}
+
+// TestHAControlSocketCollisionMatchesKea starts kea-dhcp4 with every
+// collisionCases control socket next to its HA listener and checks that Kea
+// fails to start exactly when checkHAListeners reports a conflict. The
+// configuration is the renderer's, with the control socket put in after
+// rendering (the renderer would refuse the colliding ones). The pod has a
+// second interface for the NAD case. It runs with KEA_CONFIG_CHECK=1.
+func TestHAControlSocketCollisionMatchesKea(t *testing.T) {
+	k := keaContainerCheck(t)
+	image := k.image(t, resources.ComponentDhcp4)
+	podman := func(args ...string) (string, error) {
+		out, err := exec.Command(k.podman, args...).CombinedOutput()
+		return string(out), err
+	}
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000)
+	nets := map[string]string{"kea-coll-pod-" + suffix: "10.89.181", "kea-coll-nad-" + suffix: "10.89.182"}
+	for name, prefix := range nets {
+		if out, err := podman("network", "create", "--subnet", prefix+".0/24", name); err != nil {
+			t.Fatalf("creating network: %v\n%s", err, out)
+		}
+		t.Cleanup(func() { _, _ = podman("network", "rm", "-f", name) })
+	}
+
+	for i, c := range collisionCases() {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			podIP, nadIP := fmt.Sprintf("10.89.181.%d", 10+i), fmt.Sprintf("10.89.182.%d", 10+i)
+			cs, ha := c.spec(podIP, nadIP)
+			want := checkHAListeners(ha, cs, testServerName1) != nil
+
+			// Render with a UNIX socket of the same port (HAListenerPort
+			// ignores the type), then put the case's socket in.
+			unix := &keav1alpha1.ControlSocket{SocketType: testSocketTypeUnix, SocketName: testCtrlSocket4, SocketPort: cs.SocketPort}
+			data, err := NewDhcp4ConfigRenderer(&keav1alpha1.KeaDhcp4ServerSpec{
+				InterfacesConfig: keav1alpha1.InterfacesConfig{Interfaces: []string{"*"}, DHCPSocketType: "udp"},
+				ControlSocket:    unix,
+				Subnet4:          []keav1alpha1.Subnet4{{ID: 1, Subnet: "10.89.181.0/24"}},
+				HighAvailability: ha,
+			}).RenderJSON()
+			if err != nil {
+				t.Fatalf("RenderJSON: %v", err)
 			}
-			err := checkHAListenerPort(tc.ha, tc.cs)
-			if (err != nil) != tc.conflict {
-				t.Errorf("checkHAListenerPort = %v, want conflict %v", err, tc.conflict)
+			var cfg map[string]map[string]interface{}
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatal(err)
 			}
-			if err != nil && !strings.Contains(err.Error(), "http-listener-port") {
-				t.Errorf("error %q does not name the field to set", err)
+			cfg["Dhcp4"]["control-socket"] = renderControlSocket(cs)
+			if data, err = json.Marshal(cfg); err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "kea-dhcp4.conf"), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			container := fmt.Sprintf("kea-coll-%s-%d", suffix, i)
+			if out, err := podman("run", "-d", "--name", container,
+				"--network", "kea-coll-pod-"+suffix+":ip="+podIP, "--network", "kea-coll-nad-"+suffix+":ip="+nadIP,
+				"--cap-add=NET_RAW", "--cap-add=NET_BIND_SERVICE", "--cap-add=NET_ADMIN",
+				"-v", dir+":/cfg:ro,z", "--entrypoint", "/usr/sbin/kea-dhcp4",
+				image, "-c", "/cfg/kea-dhcp4.conf"); err != nil {
+				t.Fatalf("starting kea-dhcp4: %v\n%s", err, out)
+			}
+			t.Cleanup(func() { _, _ = podman("rm", "-f", container) })
+
+			var logs string
+			started, failed := false, false
+			for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline) && !started && !failed; {
+				time.Sleep(500 * time.Millisecond)
+				logs, _ = podman("logs", container)
+				started = strings.Contains(logs, "DHCP4_STARTED")
+				failed = strings.Contains(logs, "DHCP4_INIT_FAIL") || strings.Contains(logs, "DHCP4_CONFIG_LOAD_FAIL")
+			}
+			if !started && !failed {
+				t.Fatalf("kea-dhcp4 neither started nor failed in 20s:\n%s", logs)
+			}
+			if failed && !strings.Contains(logs, "Address in use") {
+				t.Fatalf("kea-dhcp4 failed for another reason:\n%s", logs)
+			}
+			if failed != want {
+				t.Errorf("control socket %+v: Kea collision = %v, checkHAListeners conflict = %v\n%s", *cs, failed, want, logs)
 			}
 		})
 	}
