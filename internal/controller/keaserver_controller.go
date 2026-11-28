@@ -230,8 +230,8 @@ func (r *KeaServerReconciler) reconcileControlAgent(ctx context.Context, server 
 		return client.IgnoreNotFound(err)
 	}
 
-	// The condition carries the deprecation; the event is sent once, when
-	// the condition first appears, not on every reconcile.
+	// The condition carries the deprecation; the event is sent when the
+	// condition appears and suppressed while it is stored.
 	msg := "spec.controlAgent is deprecated: " + ctrlAgentDeprecatedMessage
 	if findCondition(server.Status.Conditions, keav1alpha1.ConditionTypeDeprecated) == nil {
 		r.Recorder.Event(server, corev1.EventTypeWarning, reasonControlAgentDeprecated, msg)

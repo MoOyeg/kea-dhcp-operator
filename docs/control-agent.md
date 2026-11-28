@@ -25,13 +25,19 @@ will drop the resource in a future release.
   `KeaControlAgent` without `spec.container.image` therefore never started.
   Now the operator does not deploy such an object. It sets
   `ConfigurationValid=False` with reason `ImageRequired` and the phase to
-  `Error`, emits one Warning event, and leaves any existing workload as it
+  `Error`, emits a Warning event, and leaves any existing workload as it
   is. This applies to objects stored before the upgrade and to new ones.
 - **Control sockets must be UNIX.** `control-sockets.{dhcp4,dhcp6,d2}` must
   use `socket-type: unix`. Kea's Control Agent only reaches daemons over UNIX
   sockets and rejects `socket-port`. An object with another socket type is
   not deployed either: `ConfigurationValid=False` with reason
-  `UnsupportedControlSocket`, one Warning event.
+  `UnsupportedControlSocket`, and a Warning event.
+- **Warnings repeat only when the cause changes.** The `ImageRequired`,
+  `UnsupportedControlSocket` and `ControlAgentRemovedUpstream` warnings are
+  sent when the problem appears or changes, and are suppressed while it stays
+  the same. Suppression relies on the stored condition, so a reconcile whose
+  status write fails can repeat the warning. Other events, such as
+  `Reconciled`, are not affected.
 - **Recovery.** Set `container.image` and use UNIX sockets, and the operator
   reconciles the object again. That restores reconciliation only; see the
   note above about what the deployed agent can reach.
@@ -47,7 +53,7 @@ will drop the resource in a future release.
 - **Deprecation is visible.** `kubectl`/`oc` print a deprecation warning for
   every request on `keacontrolagents`. Each `KeaControlAgent` carries a
   `Deprecated=True` condition, which stays after recovery. A `KeaServer` with
-  `spec.controlAgent` carries the same condition and gets one
+  `spec.controlAgent` carries the same condition and gets a
   `ControlAgentRemovedUpstream` Warning event when the condition appears.
 - **Not offered in OperatorHub.** The Control Agent example is no longer in
   the OperatorHub examples, and the `KeaServer` example no longer includes
@@ -108,7 +114,7 @@ API clients change in two ways:
 | **Probes** | The operator defines no probes on Kea daemon containers, so nothing to migrate. |
 | **HTTP control socket on an HA server** | **Limited today.** The operator also uses `control-socket.socket-port` as the HA listener's port. On `127.0.0.1` (the default `socket-address`) the control socket coexists with the HA listener and serves clients in the pod only. On any other address the two collide and `kea-dhcp4` 3.0.2 fails to start (`CmdHttpListener::run failed: unable to setup TCP acceptor ... Address in use`); checked with two `kea-dhcp4` 3.0.2 peers. Clients outside the pod need the HA listener on its own port first. |
 | **Service for the control port** | For `KeaDhcp4Server` and `KeaDhcp6Server` with an HTTP control socket, the operator creates a ClusterIP Service `<name>-dhcp4` / `<name>-dhcp6` on `socket-port`, reachable from every namespace unless a NetworkPolicy says otherwise. For `KeaDhcpDdns` it creates none; add your own if clients outside the pod need the endpoint. |
-| **Authentication and TLS** | Kea 3.0 supports both on daemon HTTP control sockets, but the CRDs don't expose those fields yet. An HTTP control socket accepts every Kea command, including configuration changes, so until they do: bind to `127.0.0.1` (the Service then reaches nothing, and only processes in the pod, such as the Stork agent, can connect), or restrict the Service's port to your API clients with a NetworkPolicy. |
+| **Authentication and TLS** | Kea 3.0 supports both on daemon HTTP control sockets, but the CRDs don't expose those fields yet. An HTTP control socket accepts every Kea command, including configuration changes, so until they do: bind to `127.0.0.1` (the Service then reaches nothing, and only processes in the pod, such as the Stork agent, can connect), or restrict the Service's port to your API clients with a NetworkPolicy. [HTTP control socket and its Service](crds.md#http-control-socket-and-its-service) has an example that keeps HA and Stork traffic working, and the checks to run: an allowed request answered, another denied. |
 | **Your API clients** | Point them at the daemon endpoints (see above) and test every command they send. |
 
 ## Keeping the Control Agent for now
