@@ -175,6 +175,9 @@ func TestDhcp4HAListenerAndHTTPControlSocketPorts(t *testing.T) {
 			if !w.hasControl || w.control.Port != csPort || w.control.TargetPort.IntVal != csPort {
 				t.Errorf("control Service = %+v (exists %v), want port and targetPort %d", w.control, w.hasControl, csPort)
 			}
+			// Future guard, not evidence that probes work: the operator sets
+			// no probes on Kea containers today, so this loop checks nothing
+			// until one is added, and then insists it targets a real port.
 			for _, p := range w.probePorts {
 				if p != tc.wantHAPort && p != csPort {
 					t.Errorf("a probe targets port %d, neither the HA listener nor the control socket", p)

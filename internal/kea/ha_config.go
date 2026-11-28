@@ -204,7 +204,15 @@ func renderHAHooks(ha *keav1alpha1.HAConfig, serverNameOverride string, haListen
 		}
 	}
 
-	// Configure dedicated HTTP listener for HA peer communication when using HTTP control socket.
+	// Not effective: Kea 3.0.2 ignores these three keys and binds the HA
+	// listener to this server's peer URL (host and port), which is why
+	// http-listener-port works through the peer URLs the operator fills in.
+	// Checked by running kea-dhcp4 with the keys at one port and the URL at
+	// another: only the URL's port answered. They stay because removing them
+	// changes the rendered configuration, and so the config hash, of every
+	// existing HA server with a port set, which would restart its pods
+	// (see TestLegacyWorkloadsRenderUnchanged). Don't rely on them; change
+	// the peer URLs instead.
 	if haListenerPort > 0 {
 		haConfig["http-dedicated-listener"] = true
 		haConfig["http-listener-address"] = listenAnyIP4

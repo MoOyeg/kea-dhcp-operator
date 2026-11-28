@@ -83,8 +83,13 @@ only those clients with a NetworkPolicy.
 
 A NetworkPolicy that selects the Kea pods isolates **all** their ingress on
 the pod network, not only the control port. List every other port the pods
-serve there too, or you cut them off. DHCP traffic on a NAD (secondary
-network) is not governed by Kubernetes NetworkPolicy on OVN-Kubernetes.
+serve there too, or you cut them off. That includes DHCP itself when clients
+or relays reach Kea over the pod network: add a rule for UDP 67 (DHCPv4) or
+UDP 547 (DHCPv6) from the relays' addresses. DHCP served on a NAD (secondary
+network) is outside Kubernetes NetworkPolicy; on OpenShift it is filtered by
+MultiNetworkPolicy instead, if that is enabled and a policy selects the NAD.
+Either way, check enforcement on the path your DHCP traffic actually takes:
+a client still gets a lease once the policy is in place.
 Example for a `KeaDhcp4Server` named `dhcp4-example` in `kea-system`, with
 the control socket on port 8001, the HA listener on 8000 and the Stork agent
 enabled:
@@ -140,7 +145,8 @@ spec:
 The `namespaceSelector` and `podSelector` sit in one `from` entry, so a
 client must match both. Check the policy from both sides before you rely on
 it: a request from an allowed client gets a Kea response, one from any other
-pod times out, and an HA pair still reports `load-balancing`.
+pod times out, DHCP clients still get leases, and an HA pair still reports
+`load-balancing`.
 
 ```bash
 # allowed: a pod labelled kea-api-client=true in netops

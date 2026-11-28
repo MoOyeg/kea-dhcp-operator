@@ -400,7 +400,7 @@ Control Agent deprecation and the HA listener port (PRs #12 and #13) have parser
 
 - **Upgrade and recovery.** After an in-place OLM upgrade, a `KeaControlAgent` stored without an image reports `ImageRequired` and its workload is untouched; setting an image and UNIX sockets resumes reconciliation with `Deprecated` kept; the warnings are not repeated while the cause is unchanged. HA servers without `http-listener-port` are not restarted.
 - **Standalone direct API.** A client outside the pod sends a command to a standalone server's HTTP control socket through the operator's Service and gets a Kea response.
-- **NetworkPolicy.** With the example from [CRD documentation](crds.md#http-control-socket-and-its-service), a request from an allowed client is answered and a request from another pod is refused, while HA peers and Stork keep working.
+- **NetworkPolicy.** With the example from [CRD documentation](crds.md#http-control-socket-and-its-service), a request from an allowed client is answered and a request from another pod is refused, while DHCP clients on the NAD (and relays, if any) still get leases and HA peers and Stork keep working. Checked on the deployed traffic path, not by schema validation.
 - **Externally reachable HA layout.** An HA pair with the control socket on `0.0.0.0` and its own `http-listener-port` reaches `load-balancing`; the rendered listener, the peer URLs, and the headless and per-pod Service ports and `targetPort`s agree; the control API answers through its Service from outside the pods.
 - **Catalog validation.** The bundle passes the catalog pipelines with the `KeaControlAgent` example removed.
 
