@@ -63,6 +63,14 @@ Manages a **Kea DHCPv4 server** (`kea-dhcp4` daemon).
 | `configMapRef` | Name of the ConfigMap containing the config |
 | `conditions` | `Ready`, `ConfigurationValid`, `Progressing`, and `Degraded` when something blocks the requested configuration |
 
+When the spec cannot be rendered or run, `ConfigurationValid=False` names the
+reason (`RenderError` and, for `KeaControlAgent`, `ImageRequired` or
+`UnsupportedControlSocket`) and `Ready=False` has reason
+`ConfigurationInvalid`, so anything that watches `Ready` sees the problem.
+Pods from an earlier configuration may still be running and serving; `Ready`
+describes the resource against its current spec. Once the spec is valid
+again, `Ready` follows the workload's ready replicas as usual.
+
 `Degraded=True` carries one of these reasons:
 
 | Reason | Meaning |

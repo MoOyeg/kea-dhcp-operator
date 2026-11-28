@@ -110,7 +110,7 @@ func (r *KeaControlAgentReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	configJSON, err := renderer.RenderJSON()
 	if err != nil {
-		setCondition(&agent.Status.Conditions, keav1alpha1.ConditionTypeConfigValid, "False", "RenderError", err.Error())
+		markConfigInvalid(&agent.Status.Conditions, "RenderError", err.Error())
 		agent.Status.Phase = keav1alpha1.PhaseError
 		if statusErr := r.Status().Update(ctx, agent); statusErr != nil {
 			logger.Error(statusErr, "failed to update status after config render error")
@@ -284,6 +284,8 @@ func (r *KeaControlAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 const (
 	socketTypeUnix               = "unix"
+	reasonImageRequired          = "ImageRequired"
+	reasonUnsupportedSocket      = "UnsupportedControlSocket"
 	reasonControlAgentDeprecated = "ControlAgentRemovedUpstream"
 	ctrlAgentDeprecatedMessage   = "ISC deprecated the Kea Control Agent in Kea 3.0 and removed it in Kea 3.2; " +
 		"configure an HTTP control-socket on each daemon instead (see docs/control-agent.md)"
@@ -304,7 +306,7 @@ func (r *KeaControlAgentReconciler) stopIfCannotRun(ctx context.Context, agent *
 		prev.Status != notValid || prev.Reason != reason {
 		r.Recorder.Event(agent, corev1.EventTypeWarning, reason, msg)
 	}
-	setCondition(&agent.Status.Conditions, keav1alpha1.ConditionTypeConfigValid, notValid, reason, msg)
+	markConfigInvalid(&agent.Status.Conditions, reason, msg)
 	agent.Status.Phase = keav1alpha1.PhaseError
 	agent.Status.ObservedGeneration = agent.Generation
 	return true, r.Status().Update(ctx, agent)
@@ -316,14 +318,14 @@ func (r *KeaControlAgentReconciler) stopIfCannotRun(ctx context.Context, agent *
 // only over UNIX sockets).
 func ctrlAgentSpecProblem(spec *keav1alpha1.KeaControlAgentSpec) (reason, message string) {
 	if spec.Container.Image == "" {
-		return "ImageRequired", "spec.container.image is required: ISC publishes no Kea Control Agent image, " +
+		return reasonImageRequired, "spec.container.image is required: ISC publishes no Kea Control Agent image, " +
 			"so the operator has no default; set an image you maintain or migrate (see docs/control-agent.md)"
 	}
 	if s := spec.ControlSockets; s != nil {
 		for i, cs := range []*keav1alpha1.ControlSocket{s.Dhcp4, s.Dhcp6, s.D2} {
 			field := [...]string{"control-sockets.dhcp4", "control-sockets.dhcp6", "control-sockets.d2"}[i]
 			if cs != nil && cs.SocketType != socketTypeUnix {
-				return "UnsupportedControlSocket", fmt.Sprintf("%s: the Kea Control Agent only reaches daemons over "+
+				return reasonUnsupportedSocket, fmt.Sprintf("%s: the Kea Control Agent only reaches daemons over "+
 					"UNIX sockets (socket-type %q); for HTTP configure the daemon's own control-socket (see docs/control-agent.md)", field, cs.SocketType)
 			}
 		}

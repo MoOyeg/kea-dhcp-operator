@@ -98,7 +98,7 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	configJSON, storage, err := renderDhcp6(renderer, server)
 	if err != nil {
-		setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeConfigValid, "False", "RenderError", err.Error())
+		markConfigInvalid(&server.Status.Conditions, "RenderError", err.Error())
 		server.Status.Phase = keav1alpha1.PhaseError
 		if statusErr := r.Status().Update(ctx, server); statusErr != nil {
 			logger.Error(statusErr, "failed to update status after config render error")
