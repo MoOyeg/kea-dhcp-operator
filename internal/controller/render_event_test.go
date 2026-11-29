@@ -80,9 +80,10 @@ func TestMarkConfigInvalidReportsChanges(t *testing.T) {
 
 // In every function that calls markConfigInvalid, Warning events must be
 // sent only under its result (Normal events such as Reconciled are not
-// affected), and the result must not be discarded. This covers the
-// DHCP-DDNS and Control Agent render errors, which no spec can trigger in a
-// test.
+// affected), and the result must not be discarded. This is a structural
+// check, not behavioural coverage: it is the only check on the DHCP-DDNS and
+// Control Agent render-error paths, which no spec can trigger (their
+// renderers only fail on a JSON encoding error).
 func TestWarningsFollowConfigInvalidChanges(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -206,7 +207,8 @@ func within(n ast.Node, blocks []*ast.BlockStmt) bool {
 }
 
 // A render error that persists across retries is announced once; a different
-// problem is announced again; the fixed spec announces nothing.
+// problem is announced again; the fixed spec announces nothing; the first
+// problem coming back after the recovery is announced again.
 func TestRenderErrorWarnedOncePerProblem(t *testing.T) {
 	ttl, lo := int32(600), int32(60)
 	s4 := haDhcp4Server(1)
@@ -278,6 +280,10 @@ func TestRenderErrorWarnedOncePerProblem(t *testing.T) {
 			step("then ddns-ttl with ddns-ttl-min (a different message)", 3, 1)
 			update(nil, nil)
 			step("fixed", 2, 0)
+			// Recovery clears the stored problem, so the same problem again is
+			// news and must be announced.
+			update(ttlPercentJSON("0.5"), nil)
+			step("the first problem again, after recovery", 3, 1)
 		})
 	}
 }
