@@ -423,6 +423,31 @@ v0.0.38 (#14 and #15) was validated on November 29, 2026, on the same cluster (O
 - **Separate finding.** During the run, a MachineConfig rollout rebooted the node running the long-lived server. Its pod came back with the same `/var/run/kea` emptyDir. Kea then found its own stale PID file (PID 1) and refused to start (`DHCP4_ALREADY_RUNNING`), crash-looping until the pod was recreated. This affects every released version and is tracked separately.
 - **Catalog checks.** The 0.0.38 bundle passes `operator-sdk bundle validate` (`operatorhub`, `operatorframework`) and the re-implemented community-operators-prod static rules. `opm validate` passes for a catalog with v0.0.37 → v0.0.38. The catalog pipelines run on the release PRs.
 
+v0.0.39 (#22, stale PID files, TemplateRevision 5) was validated on November 29, 2026, on the same cluster with `v0.0.39-rc1` (`sha256:7f582027…`, built from `main` `47cccff`); `v0.0.39` is this image re-tagged. The operator was upgraded in place v0.0.35 → v0.0.36 → v0.0.37 → v0.0.38 (the published image) → rc1. Kea ran `kea-dhcp4@sha256:384c936f…`. Four dedicated servers ran on the pod network:
+
+| Server | Layout | Leases |
+|---|---|---|
+| `pid-std` | Deployment | memfile |
+| `pid-ha` | StatefulSet (HA) | memfile |
+| `pid-db` | Deployment | MySQL |
+| `pid-dbha` | StatefulSet (HA) | MySQL |
+
+No node was rebooted and the long-lived server was not touched. A container restart was simulated with `crictl stop --timeout 0` from a node debug pod: it stops only the Kea container, so the PID file stays, and keeps the pod and its `/var/run/kea` emptyDir.
+
+- **Upgrade to rc1.**
+  - The MySQL-backed servers moved to revision 5 with exactly one pod replacement each.
+  - The memfile servers stayed on revision 4 with `RestartPending=True` and the same pods.
+  - The long-lived memfile server stayed on its revision-1 template, held.
+- **Revision 5 recovers.** Stopping the Kea container on the MySQL-backed Deployment and on both pods of the MySQL-backed HA pair left a stale PID file each time. Each container came back by itself: same pod UID, one restart, Ready, Kea started.
+- **Held memfile workloads remain vulnerable.** The same stop on the held revision-4 memfile Deployment reproduced the failure: `DHCP4_ALREADY_RUNNING` and a crash loop. A memfile workload stays exposed until revision 5 is applied to it, by approving the restart (`kea.openshift.io/approve-restart=5`) or by its next spec or configuration change. Until then, deleting a looping pod recovers it. [CRD documentation](crds.md#operator-upgrades-and-memfile-leases) says so.
+- **Approval applies revision 5.** Approving the restart on both memfile servers applied revision 5 and cleared `RestartPending`. The container stop on the memfile Deployment and on both HA pods then recovered by itself, and the HA pair returned to `load-balancing`.
+- **Cluster restore.**
+  - The test servers, their RoleBindings, and the MySQL Secret were deleted; no leases had been written.
+  - The operator was removed with `operator-sdk cleanup --delete-all=false --delete-crds=false --delete-operator-groups=true`, which keeps the CRDs and their objects, and v0.0.35 was reinstalled. OLM restored v0.0.35's CRD schemas.
+  - The long-lived server kept its pod (same UID, no restart, Deployment generation unchanged) throughout the run.
+  - **Retained difference:** unlike earlier restores, the `kea-dhcp` SCC was not deleted and recreated, to avoid any window affecting the long-lived server. It still allows the `persistentVolumeClaim` volume type that v0.0.37 and later add for `leaseStorage`, which v0.0.35 does not use.
+- **Catalog checks.** The 0.0.39 bundle passes `operator-sdk bundle validate` (`operatorhub`, `operatorframework`) and the re-implemented community-operators-prod static rules. The catalog pipelines run on the release PRs.
+
 Release 1 left one known limitation from Step 2: the per-ordinal ConfigMaps were updated in place, so a failed write could leave ordinal 0 on the new configuration and ordinal 1 on the old one until the retry succeeded. B2 removes that window.
 
 Steps 4 and 5 can be developed in either order once failure propagation and mode guards exist, but HA durability must pass before the combined release. CI and tests should accompany each PR rather than arrive only in H2. Update [CRD documentation](crds.md), [architecture](architecture.md), [HA examples](ha.md), and [quickstart](quickstart.md) in the PR that changes their behavior.
