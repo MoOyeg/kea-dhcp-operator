@@ -182,7 +182,7 @@ func TestHAControlSocketCollisionMatchesKea(t *testing.T) {
 			// ignores the type), then put the case's socket in.
 			unix := &keav1alpha1.ControlSocket{SocketType: testSocketTypeUnix, SocketName: testCtrlSocket4, SocketPort: cs.SocketPort}
 			data, err := NewDhcp4ConfigRenderer(&keav1alpha1.KeaDhcp4ServerSpec{
-				InterfacesConfig: keav1alpha1.InterfacesConfig{Interfaces: []string{"*"}, DHCPSocketType: "udp"},
+				InterfacesConfig: keav1alpha1.InterfacesConfig{Interfaces: []string{"*"}, DHCPSocketType: testDHCPSocketUDP},
 				ControlSocket:    unix,
 				Subnet4:          []keav1alpha1.Subnet4{{ID: 1, Subnet: "10.89.181.0/24"}},
 				HighAvailability: ha,
@@ -324,7 +324,7 @@ func TestHAPeersWithHTTPControlSocketsInKea(t *testing.T) {
 			hb, mrd, sync := int32(1000), int32(3000), int32(5000)
 			for _, name := range []string{testServerName1, testServerName2} {
 				spec := &keav1alpha1.KeaDhcp4ServerSpec{
-					InterfacesConfig: keav1alpha1.InterfacesConfig{Interfaces: []string{"*"}, DHCPSocketType: "udp"},
+					InterfacesConfig: keav1alpha1.InterfacesConfig{Interfaces: []string{"*"}, DHCPSocketType: testDHCPSocketUDP},
 					ControlSocket:    cs,
 					Subnet4: []keav1alpha1.Subnet4{{ID: 1, Subnet: subnet,
 						Pools: []keav1alpha1.Pool4{{Pool: tc.net + ".100 - " + tc.net + ".200"}}}},

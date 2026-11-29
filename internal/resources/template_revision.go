@@ -37,7 +37,9 @@ package resources
 //     the HA init container stops on its first failing step.
 //   - 4: HA pods mount revision-specific (staged) per-ordinal ConfigMaps and
 //     configuration Secrets.
-const TemplateRevision = "4"
+//   - 5: every Kea container removes stale PID files from /var/run/kea before
+//     starting Kea (#22).
+const TemplateRevision = "5"
 
 // LegacyTemplateRevision is the revision of workloads created before the
 // operator recorded one.

@@ -334,14 +334,30 @@ func leaseVolumeSource(claimName string) corev1.VolumeSource {
 	return corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claimName}}
 }
 
-// withRunDirPermissions prefixes the container command with a chmod of the
-// control-socket directory. An existing "sh -c" script is prefixed in place;
-// any other command is wrapped in "sh -c" and exec'd so the Kea binary
-// replaces the shell (stork-agent detects Kea by its absolute binary path).
-func withRunDirPermissions(cmd []string) []string {
-	chmod := fmt.Sprintf("chmod 750 %s; ", RunMountPath)
+// RemoveStalePIDFiles is the shell step every Kea container runs before it
+// starts Kea. /var/run/kea is an emptyDir, so it keeps its contents across
+// container restarts, including the restart after a node reboot, while the
+// pod object lives on. Kea's PID file from the previous container stays
+// there, and the new Kea, also PID 1 in its container, then finds "itself"
+// running and exits (DHCP4_ALREADY_RUNNING) on every start (#22). The step
+// runs in the container command, not an init container, so it covers every
+// container start. Each pod runs one Kea daemon, so no live process owns a
+// PID file at this point.
+const RemoveStalePIDFiles = "rm -f " + RunMountPath + "/*.pid; "
+
+// withShellPrefix prefixes the container command with a shell step. An
+// existing "sh -c" script is prefixed in place; any other command is wrapped
+// in "sh -c" and exec'd so the Kea binary replaces the shell (stork-agent
+// detects Kea by its absolute binary path).
+func withShellPrefix(cmd []string, prefix string) []string {
 	if len(cmd) == 3 && cmd[0] == "sh" && cmd[1] == "-c" {
-		return []string{"sh", "-c", chmod + cmd[2]}
+		return []string{"sh", "-c", prefix + cmd[2]}
 	}
-	return []string{"sh", "-c", chmod + "exec " + strings.Join(cmd, " ")}
+	return []string{"sh", "-c", prefix + "exec " + strings.Join(cmd, " ")}
+}
+
+// withRunDirPermissions prefixes the container command with a chmod of the
+// control-socket directory and the removal of stale PID files.
+func withRunDirPermissions(cmd []string) []string {
+	return withShellPrefix(cmd, fmt.Sprintf("chmod 750 %s; ", RunMountPath)+RemoveStalePIDFiles)
 }
