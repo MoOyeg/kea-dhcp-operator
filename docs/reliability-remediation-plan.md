@@ -410,6 +410,19 @@ Not covered: two-VLAN isolation, DHCPv6 HA (no DHCPv6 VLAN on the cluster), DHCP
 
 Tracked separately: render-error Warning events repeat on every retry (12 in 20 seconds during the collision check; #15), and a spec that cannot run leaves an earlier `Ready=True` next to `ConfigurationValid=False` (#14).
 
+v0.0.38 (#14 and #15) was validated on November 29, 2026, on the same cluster (OpenShift 4.22 / Kubernetes 1.35). The operator was upgraded in place v0.0.35 → v0.0.36 → v0.0.37 (the published image, `sha256:10896f08…`) → `v0.0.38-rc1` (`sha256:6057744f…`, built from `main` `d8a59e2`; `v0.0.38` is this image re-tagged). Kea ran `kea-dhcp4@sha256:384c936f…`. A standalone test server was used, so no DHCP traffic was involved.
+
+- **Before the fix, on v0.0.37.** An invalid spec (`ddns-ttl` with `ddns-ttl-percent`) left `Ready=True` next to `ConfigurationValid=False` and phase `Error`. It also produced 15 identical `ConfigRenderError` warnings in 90 seconds.
+- **Upgrade to rc1.** No pod was replaced or restarted.
+- **On rc1:**
+  - the same invalid spec set `Ready=False/ConfigurationInvalid` and sent one warning in 90 seconds, while the running pod kept serving;
+  - a different problem (`ddns-ttl-min`) sent one more;
+  - the fix returned `Ready=True/DeploymentReady` with the same pod;
+  - the first problem coming back after the recovery sent exactly one more.
+- **Control Agent.** A `KeaControlAgent` without an image showed `Ready=False/ConfigurationInvalid` with `ImageRequired`, got one warning across several reconciles, and was not deployed.
+- **Separate finding.** During the run, a MachineConfig rollout rebooted the node running the long-lived server. Its pod came back with the same `/var/run/kea` emptyDir. Kea then found its own stale PID file (PID 1) and refused to start (`DHCP4_ALREADY_RUNNING`), crash-looping until the pod was recreated. This affects every released version and is tracked separately.
+- **Catalog checks.** The 0.0.38 bundle passes `operator-sdk bundle validate` (`operatorhub`, `operatorframework`) and the re-implemented community-operators-prod static rules. `opm validate` passes for a catalog with v0.0.37 → v0.0.38. The catalog pipelines run on the release PRs.
+
 Release 1 left one known limitation from Step 2: the per-ordinal ConfigMaps were updated in place, so a failed write could leave ordinal 0 on the new configuration and ordinal 1 on the old one until the retry succeeded. B2 removes that window.
 
 Steps 4 and 5 can be developed in either order once failure propagation and mode guards exist, but HA durability must pass before the combined release. CI and tests should accompany each PR rather than arrive only in H2. Update [CRD documentation](crds.md), [architecture](architecture.md), [HA examples](ha.md), and [quickstart](quickstart.md) in the PR that changes their behavior.
