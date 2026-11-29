@@ -23,7 +23,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -110,13 +109,7 @@ func (r *KeaControlAgentReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	configJSON, err := renderer.RenderJSON()
 	if err != nil {
-		markConfigInvalid(&agent.Status.Conditions, "RenderError", err.Error())
-		agent.Status.Phase = keav1alpha1.PhaseError
-		if statusErr := r.Status().Update(ctx, agent); statusErr != nil {
-			logger.Error(statusErr, "failed to update status after config render error")
-		}
-		r.Recorder.Eventf(agent, corev1.EventTypeWarning, "ConfigRenderError", "Failed to render configuration: %v", err)
-		return ctrl.Result{}, fmt.Errorf("rendering config: %w", err)
+		return r.failCtrlAgentRender(ctx, agent, err)
 	}
 
 	// 3. Compute config hash.
@@ -291,6 +284,20 @@ const (
 		"configure an HTTP control-socket on each daemon instead (see docs/control-agent.md)"
 )
 
+// failCtrlAgentRender records a configuration that cannot be rendered and
+// stops the reconcile before anything is written; the error requeues it.
+func (r *KeaControlAgentReconciler) failCtrlAgentRender(ctx context.Context, agent *keav1alpha1.KeaControlAgent, err error) (ctrl.Result, error) {
+	changed := markConfigInvalid(&agent.Status.Conditions, "RenderError", err.Error())
+	agent.Status.Phase = keav1alpha1.PhaseError
+	if statusErr := r.Status().Update(ctx, agent); statusErr != nil {
+		log.FromContext(ctx).Error(statusErr, "failed to update status after config render error")
+	}
+	if changed {
+		r.Recorder.Eventf(agent, corev1.EventTypeWarning, "ConfigRenderError", "Failed to render configuration: %v", err)
+	}
+	return ctrl.Result{}, fmt.Errorf("rendering config: %w", err)
+}
+
 // stopIfCannotRun reports a spec that cannot run (see ctrlAgentSpecProblem)
 // in the status and returns true, leaving the workload alone. It warns when
 // the problem appears or changes and stays quiet while the stored condition
@@ -301,12 +308,9 @@ func (r *KeaControlAgentReconciler) stopIfCannotRun(ctx context.Context, agent *
 	if reason == "" {
 		return false, nil
 	}
-	notValid := string(metav1.ConditionFalse)
-	if prev := findCondition(agent.Status.Conditions, keav1alpha1.ConditionTypeConfigValid); prev == nil ||
-		prev.Status != notValid || prev.Reason != reason {
+	if changed := markConfigInvalid(&agent.Status.Conditions, reason, msg); changed {
 		r.Recorder.Event(agent, corev1.EventTypeWarning, reason, msg)
 	}
-	markConfigInvalid(&agent.Status.Conditions, reason, msg)
 	agent.Status.Phase = keav1alpha1.PhaseError
 	agent.Status.ObservedGeneration = agent.Generation
 	return true, r.Status().Update(ctx, agent)

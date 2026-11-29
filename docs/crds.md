@@ -71,6 +71,13 @@ Pods from an earlier configuration may still be running and serving; `Ready`
 describes the resource against its current spec. Once the spec is valid
 again, `Ready` follows the workload's ready replicas as usual.
 
+The Warning event for such a problem (`ConfigRenderError`, or
+`ImageRequired` / `UnsupportedControlSocket` for `KeaControlAgent`) is sent
+when the problem appears or changes, not on every retry; the stored
+`ConfigurationValid` condition carries it in between. The operator still
+retries a render error with backoff. If the status cannot be written, the
+next retry sends the event again.
+
 `Degraded=True` carries one of these reasons:
 
 | Reason | Meaning |

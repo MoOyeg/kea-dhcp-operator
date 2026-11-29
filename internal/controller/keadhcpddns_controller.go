@@ -100,12 +100,14 @@ func (r *KeaDhcpDdnsReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	configJSON, err := renderer.RenderJSON()
 	if err != nil {
-		markConfigInvalid(&ddns.Status.Conditions, "RenderError", err.Error())
+		changed := markConfigInvalid(&ddns.Status.Conditions, "RenderError", err.Error())
 		ddns.Status.Phase = keav1alpha1.PhaseError
 		if statusErr := r.Status().Update(ctx, ddns); statusErr != nil {
 			logger.Error(statusErr, "failed to update status after config render error")
 		}
-		r.Recorder.Eventf(ddns, corev1.EventTypeWarning, "ConfigRenderError", "Failed to render configuration: %v", err)
+		if changed {
+			r.Recorder.Eventf(ddns, corev1.EventTypeWarning, "ConfigRenderError", "Failed to render configuration: %v", err)
+		}
 		return ctrl.Result{}, fmt.Errorf("rendering config: %w", err)
 	}
 
