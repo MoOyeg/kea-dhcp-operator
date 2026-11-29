@@ -4,7 +4,7 @@ metadata:
   annotations:
     kea.openshift.io/applied-generation: "0"
     kea.openshift.io/config-revision: 622f7a26b8
-    kea.openshift.io/template-revision: "4"
+    kea.openshift.io/template-revision: "5"
   labels:
     app.kubernetes.io/component: dhcp4
     app.kubernetes.io/instance: ha-test
@@ -57,9 +57,9 @@ spec:
             weight: 100
       containers:
       - command:
-        - /usr/sbin/kea-dhcp4
+        - sh
         - -c
-        - /etc/kea/kea-dhcp4.conf
+        - rm -f /var/run/kea/*.pid; exec /usr/sbin/kea-dhcp4 -c /etc/kea/kea-dhcp4.conf
         image: docker.cloudsmith.io/isc/docker/kea-dhcp4:3.0.2
         name: dhcp4
         resources: {}

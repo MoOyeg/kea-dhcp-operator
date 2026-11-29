@@ -359,6 +359,9 @@ ip_last=$((d + ordinal + 2)); `+
 			)}
 		}
 	}
+	// The init container fixes the directory permissions once per pod; stale
+	// PID files must go on every container start.
+	mainCmd = withShellPrefix(mainCmd, RemoveStalePIDFiles)
 	mainContainer := corev1.Container{
 		Name:            p.Component,
 		Image:           image,

@@ -237,6 +237,11 @@ kubectl annotate kd4 <name> -n <namespace> --overwrite kea.openshift.io/approve-
 
 Before approving, [preserve the leases](ha.md#preserving-memfile-leases) if they matter. Each workload records the template revision that rendered it in the `kea.openshift.io/template-revision` annotation on its Deployment or StatefulSet.
 
+**Template revision 5 (stale PID files).** Every Kea container now removes stale PID files from `/var/run/kea` before it starts Kea. Without that step, a container restarted inside the same pod (after a node reboot, an OOM kill, or any container restart) finds the previous Kea's PID file in the `emptyDir`, sees PID 1 "running", and exits with `DHCP4_ALREADY_RUNNING` on every start until the pod is deleted. On upgrade:
+
+- Workloads with a database lease backend move to revision 5 at once. Their pods roll once.
+- Memfile workloads keep their old template and report `RestartPending=True`, so they stay exposed to the crash loop until they move to revision 5. Approve the restart (after preserving the leases if they matter), or let the next spec or configuration change apply it. Until then, recover a pod that loops with `DHCP4_ALREADY_RUNNING` by deleting it.
+
 Upgrading the operator never restarts pods to start tracking credentials: workloads created by an earlier release adopt their current revision, recorded on the Deployment or StatefulSet object, without a pod template change. A Secret rotated before the upgrade is therefore not detected until it changes again.
 
 To rotate a database password: create the new credential in the database (MySQL can keep both passwords with `RETAIN CURRENT PASSWORD`), update the Secret, wait for the pods to roll or approve the pending revision, then revoke the old credential.

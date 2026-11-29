@@ -183,6 +183,9 @@ func TestOperatorUpgradeAppliesTemplateWithDatabaseLeases(t *testing.T) {
 	}
 }
 
+// testRevisionV0038 is the TemplateRevision v0.0.38 recorded on its workloads.
+const testRevisionV0038 = "4"
+
 func TestDecideTemplateHold(t *testing.T) {
 	owner := &keav1alpha1.KeaDhcp4Server{ObjectMeta: metav1.ObjectMeta{Generation: 3}}
 	workload := func(rev, gen string) *appsv1.StatefulSet {
@@ -210,6 +213,10 @@ func TestDecideTemplateHold(t *testing.T) {
 		{"older revision with a spec change applies", workload(resources.LegacyTemplateRevision, "2"), false, hashCfg, false},
 		{"older revision with a config change applies", workload(resources.LegacyTemplateRevision, "3"), false, hashCfg2, false},
 		{"database leases apply", workload("", ""), true, hashCfg, false},
+		// Upgrading from v0.0.38 (revision 4) to the stale-PID fix (revision 5).
+		{"v0.0.38 memfile workload is held", workload(testRevisionV0038, "3"), false, hashCfg, true},
+		{"v0.0.38 workload with database leases applies", workload(testRevisionV0038, "3"), true, hashCfg, false},
+		{"v0.0.38 workload with a spec change applies", workload(testRevisionV0038, "2"), false, hashCfg, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

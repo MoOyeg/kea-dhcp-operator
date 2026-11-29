@@ -37,6 +37,9 @@ import (
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
 )
 
+// The golden files change only together with resources.TemplateRevision: a
+// change to these objects restarts pods on upgrade. They were last
+// regenerated for revision 5 (stale PID file removal, #22).
 var updateWorkloadGolden = flag.Bool("update-workload-golden", false,
 	"rewrite testdata/workload-golden from the current code")
 

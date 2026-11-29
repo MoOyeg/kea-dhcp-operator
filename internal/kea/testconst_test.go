@@ -35,6 +35,7 @@ const (
 	testUserAdmin        = "admin"
 	testRoleReadonly     = "readonly"
 	testSocketTypeUnix   = "unix"
+	testDHCPSocketUDP    = "udp"
 	testTSIGKeyMD5       = "my-hmac-md5"
 	testTSIGKeySHA256    = "my-hmac-sha256"
 	testTSIGAlgMD5       = "HMAC-MD5"
