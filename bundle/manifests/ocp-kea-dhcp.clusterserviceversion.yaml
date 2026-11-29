@@ -398,14 +398,14 @@ metadata:
     capabilities: Basic Install
     categories: Networking
     com.redhat.openshift.versions: v4.18
-    containerImage: quay.io/mooyeg/ocp-kea-dhcp:v0.0.37
-    createdAt: "2026-11-28T18:48:15Z"
+    containerImage: quay.io/mooyeg/ocp-kea-dhcp:v0.0.38
+    createdAt: "2026-11-29T05:06:31Z"
     description: Manages ISC Kea DHCP servers on Kubernetes and OpenShift
     operators.operatorframework.io/builder: operator-sdk-v1.38.0
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
     repository: https://github.com/MoOyeg/kea-dhcp-operator
     support: moyegunl@redhat.com
-  name: ocp-kea-dhcp.v0.0.37
+  name: ocp-kea-dhcp.v0.0.38
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
@@ -709,7 +709,7 @@ spec:
                 - --health-probe-bind-address=:8081
                 command:
                 - /manager
-                image: quay.io/mooyeg/ocp-kea-dhcp:v0.0.37
+                image: quay.io/mooyeg/ocp-kea-dhcp:v0.0.38
                 livenessProbe:
                   httpGet:
                     path: /healthz
@@ -802,4 +802,4 @@ spec:
   minKubeVersion: 1.28.0
   provider:
     name: Moyo Oyegunle
-  version: 0.0.37
+  version: 0.0.38
