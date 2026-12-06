@@ -39,7 +39,10 @@ package resources
 //     configuration Secrets.
 //   - 5: every Kea container removes stale PID files from /var/run/kea before
 //     starting Kea (#22).
-const TemplateRevision = "5"
+//   - 6: the DHCPv4, DHCPv6 and DHCP-DDNS containers get startup, liveness
+//     and readiness probes against a loopback probe control socket, which
+//     the rendered configuration gains (see internal/health).
+const TemplateRevision = "6"
 
 // LegacyTemplateRevision is the revision of workloads created before the
 // operator recorded one.

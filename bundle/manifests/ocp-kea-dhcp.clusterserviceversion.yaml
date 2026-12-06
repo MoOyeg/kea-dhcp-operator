@@ -573,6 +573,12 @@ spec:
           - update
           - watch
         - apiGroups:
+          - apps
+          resources:
+          - replicasets
+          verbs:
+          - get
+        - apiGroups:
           - kea.openshift.io
           resources:
           - keacontrolagents
@@ -772,6 +778,12 @@ spec:
           verbs:
           - create
           - patch
+        - apiGroups:
+          - ""
+          resources:
+          - pods/exec
+          verbs:
+          - create
         serviceAccountName: ocp-kea-dhcp-controller-manager
     strategy: deployment
   installModes:

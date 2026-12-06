@@ -164,7 +164,7 @@ type credentialRollout struct {
 //     revision; otherwise it is held back and reported as pending.
 //
 // existing is the current Deployment or StatefulSet, or nil.
-func decideCredentialRollout(existing client.Object, desired, configHash string, autoRoll bool, approved string) credentialRollout {
+func decideCredentialRollout(existing client.Object, desired string, hashes configHashes, autoRoll bool, approved string) credentialRollout {
 	if desired == "" {
 		return credentialRollout{}
 	}
@@ -177,7 +177,7 @@ func decideCredentialRollout(existing client.Object, desired, configHash string,
 	if applied == "" {
 		applied = existing.GetAnnotations()[resources.AppliedCredentialsRevisionAnnotation]
 	}
-	configRoll := template[resources.ConfigHashAnnotation] != configHash
+	configRoll := hashes.changedFrom(template[resources.ConfigHashAnnotation])
 	switch {
 	case applied == desired:
 		return credentialRollout{stamp: stamped, applied: desired}
@@ -243,9 +243,9 @@ func planCredentialRollout(ctx context.Context, c client.Reader, key types.Names
 		if !apierrors.IsNotFound(err) {
 			return credentialRollout{}, fmt.Errorf("reading workload %s: %w", key.Name, err)
 		}
-		return decideCredentialRollout(nil, desired, configHash, autoRoll, approved), nil
+		return decideCredentialRollout(nil, desired, configHashes{current: configHash}, autoRoll, approved), nil
 	}
-	return decideCredentialRollout(obj, desired, configHash, autoRoll, approved), nil
+	return decideCredentialRollout(obj, desired, configHashes{current: configHash}, autoRoll, approved), nil
 }
 
 // withAppliedCredentials records the applied credentials revision on a

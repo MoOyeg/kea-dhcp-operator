@@ -452,6 +452,10 @@ type KeaDhcp4ServerStatus struct {
 	// Only populated when a NAD interface and subnet are configured.
 	// +optional
 	NADAddresses []string `json:"nadAddresses,omitempty"`
+
+	// What each Kea pod reported to the operator, ordered by pod name.
+	// +optional
+	Instances []InstanceStatus `json:"instances,omitempty"`
 }
 
 // +kubebuilder:object:root=true

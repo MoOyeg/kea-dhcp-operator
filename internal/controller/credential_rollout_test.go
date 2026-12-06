@@ -75,13 +75,13 @@ func TestDecideCredentialRollout(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := decideCredentialRollout(tc.existing, revNew, tc.configHash, tc.autoRoll, tc.approved)
+			got := decideCredentialRollout(tc.existing, revNew, configHashes{current: tc.configHash}, tc.autoRoll, tc.approved)
 			if got != tc.want {
 				t.Errorf("got %+v, want %+v", got, tc.want)
 			}
 		})
 	}
-	if got := decideCredentialRollout(workloadWith(stamped(revOld), nil), "", hashCfg, false, ""); got != (credentialRollout{}) {
+	if got := decideCredentialRollout(workloadWith(stamped(revOld), nil), "", configHashes{current: hashCfg}, false, ""); got != (credentialRollout{}) {
 		t.Errorf("no credentials referenced: got %+v, want nothing stamped", got)
 	}
 }

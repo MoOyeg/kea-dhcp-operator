@@ -51,8 +51,6 @@ const (
 	testFailMsgWrite = "injected ConfigMap write failure"
 	testHAModeLB     = "load-balancing"
 	testRoleSecond   = "secondary"
-	condTrue         = string(metav1.ConditionTrue)
-	condFalse        = string(metav1.ConditionFalse)
 )
 
 func ttlPercentJSON(raw string) *apiextensionsv1.JSON {

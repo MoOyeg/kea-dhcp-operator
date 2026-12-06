@@ -262,7 +262,7 @@ func (r *KeaStorkServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	if readyReplicas > 0 && readyReplicas == replicas {
 		server.Status.Phase = keav1alpha1.PhaseRunning
-		setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeReady, "True", "DeploymentReady", "All replicas are ready")
+		setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeReady, "True", reasonDeploymentReady, "All replicas are ready")
 		setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeProgressing, "False", "DeploymentComplete", "Deployment is complete")
 	} else {
 		server.Status.Phase = keav1alpha1.PhaseProgressing

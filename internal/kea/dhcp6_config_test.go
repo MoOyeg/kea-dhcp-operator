@@ -216,7 +216,7 @@ func TestDhcp6FullConfig(t *testing.T) {
 	for _, key := range []string{
 		"interfaces-config", "valid-lifetime", "preferred-lifetime", "renew-timer",
 		"rebind-timer", "rapid-commit", "server-tag", testLeaseDatabaseK, "subnet6",
-		"option-data", "loggers", "control-socket",
+		"option-data", "loggers", testControlSocketsK,
 	} {
 		if _, ok := dhcp6[key]; !ok {
 			t.Errorf("expected key %q to be present in full config", key)
