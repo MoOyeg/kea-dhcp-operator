@@ -170,23 +170,36 @@ type instanceCollector struct {
 	now    func() time.Time
 }
 
-// collect returns the status of every running pod of workload (a Deployment
-// or StatefulSet the CR controls), ordered by pod name. Pods that the
+// collect returns the status of each pod, in order.
+func (c instanceCollector) collect(ctx context.Context, pods []rolloutPod, component string) []keav1alpha1.InstanceStatus {
+	if len(pods) == 0 {
+		return nil
+	}
+	out := make([]keav1alpha1.InstanceStatus, 0, len(pods))
+	for _, p := range pods {
+		out = append(out, c.instance(ctx, p.pod, component))
+	}
+	return out
+}
+
+// pods returns the pods that workload (a Deployment or StatefulSet the CR
+// controls) controls and that are not being deleted, ordered by name, each
+// with whether it belongs to the workload's latest revision. Pods that the
 // workload does not control are ignored, whatever their labels.
-func (c instanceCollector) collect(ctx context.Context, workload client.Object, crName, component string) ([]keav1alpha1.InstanceStatus, error) {
+func (c instanceCollector) pods(ctx context.Context, workload client.Object, crName, component string) ([]rolloutPod, error) {
 	var pods corev1.PodList
 	if err := c.reader.List(ctx, &pods, client.InNamespace(workload.GetNamespace()),
 		client.MatchingLabels(resources.CommonLabels(crName, component))); err != nil {
 		return nil, fmt.Errorf("listing pods: %w", err)
 	}
 	sort.Slice(pods.Items, func(i, j int) bool { return pods.Items[i].Name < pods.Items[j].Name })
-	var out []keav1alpha1.InstanceStatus
+	var out []rolloutPod
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if pod.DeletionTimestamp != nil {
 			continue
 		}
-		owned, err := c.controls(ctx, workload, pod)
+		owned, latest, err := c.controls(ctx, workload, pod)
 		if err != nil {
 			return nil, err
 		}
@@ -194,36 +207,43 @@ func (c instanceCollector) collect(ctx context.Context, workload client.Object, 
 			logf.FromContext(ctx).Info("ignoring a pod with the workload's labels that the workload does not control", "pod", pod.Name)
 			continue
 		}
-		out = append(out, c.instance(ctx, pod, component))
+		out = append(out, rolloutPod{pod: pod, latest: latest})
 	}
 	return out, nil
 }
 
 // controls reports whether workload is the pod's controller: directly for a
-// StatefulSet, through a ReplicaSet it controls for a Deployment.
-func (c instanceCollector) controls(ctx context.Context, workload client.Object, pod *corev1.Pod) (bool, error) {
+// StatefulSet, through a ReplicaSet it controls for a Deployment. latest
+// reports whether the pod belongs to the workload's latest revision.
+func (c instanceCollector) controls(ctx context.Context, workload client.Object, pod *corev1.Pod) (owned, latest bool, err error) {
 	ref := metav1.GetControllerOf(pod)
 	if ref == nil {
-		return false, nil
+		return false, false, nil
 	}
-	switch workload.(type) {
+	switch w := workload.(type) {
 	case *appsv1.StatefulSet:
-		return ref.Kind == kindStatefulSet && ref.UID == workload.GetUID(), nil
+		if ref.Kind != kindStatefulSet || ref.UID != w.UID {
+			return false, false, nil
+		}
+		return true, latestStatefulSetPod(w, pod), nil
 	case *appsv1.Deployment:
 		if ref.Kind != "ReplicaSet" {
-			return false, nil
+			return false, false, nil
 		}
 		var rs appsv1.ReplicaSet
 		if err := c.reader.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: ref.Name}, &rs); err != nil {
 			if apierrors.IsNotFound(err) {
-				return false, nil
+				return false, false, nil
 			}
-			return false, fmt.Errorf("reading ReplicaSet %s: %w", ref.Name, err)
+			return false, false, fmt.Errorf("reading ReplicaSet %s: %w", ref.Name, err)
 		}
 		rsRef := metav1.GetControllerOf(&rs)
-		return rs.UID == ref.UID && rsRef != nil && rsRef.Kind == kindDeployment && rsRef.UID == workload.GetUID(), nil
+		if rs.UID != ref.UID || rsRef == nil || rsRef.Kind != kindDeployment || rsRef.UID != w.UID {
+			return false, false, nil
+		}
+		return true, latestReplicaSet(w, &rs), nil
 	}
-	return false, nil
+	return false, false, nil
 }
 
 // instance collects one pod's status.
@@ -408,12 +428,42 @@ func probeSocketPending(workload client.Object) bool {
 	return err == nil && n < firstProbeRevision
 }
 
-// reportInstances collects the pods' status into instances and sets Ready
-// and, for an HA server, HADegraded. Without an executor, or while the pods
-// have no probe socket yet, it only sets Ready from the replica counts, as
-// before. It returns how soon to look again (0: only on the next event).
+// reportInstances lists the workload's pods, collects their status into
+// instances, and sets Ready, ConfigurationApplied and, for an HA server,
+// HADegraded. Without an executor, or while the pods have no probe socket
+// yet, it sets Ready from the replica counts only, as before. It returns how
+// soon to look again (0: only on the next event).
 func reportInstances(ctx context.Context, c instanceCollector, workload client.Object, crName, component string,
-	ha bool, readyReplicas, desired int32, conditions *[]keav1alpha1.ConditionStatus, instances *[]keav1alpha1.InstanceStatus) time.Duration {
+	ha bool, generation int64, readyReplicas, desired int32, conditions *[]keav1alpha1.ConditionStatus,
+	instances *[]keav1alpha1.InstanceStatus) time.Duration {
+	var pods []rolloutPod
+	var podsErr error
+	if workload != nil {
+		if pods, podsErr = c.pods(ctx, workload, crName, component); podsErr != nil {
+			logf.FromContext(ctx).Error(podsErr, "listing the Kea pods")
+		}
+	}
+
+	applied, reason, msg := configAppliedCondition(workload, pods, desired, component)
+	if podsErr != nil {
+		applied, reason, msg = condUnknown, reasonStatusCollectionFailed, truncate(podsErr.Error())
+	}
+	setGenerationCondition(conditions, keav1alpha1.ConditionTypeConfigApplied, generation, applied, reason, msg)
+
+	recheck := reportHealth(ctx, c, workload, pods, podsErr, component, ha, readyReplicas, desired, conditions, instances)
+	// Nothing tells the operator that a pod of the latest revision became
+	// ready or failed while Ready stays True on the earlier revision's pods.
+	if applied != condTrue {
+		recheck = statusPollInterval
+	}
+	return recheck
+}
+
+// reportHealth collects the pods' status into instances and sets Ready and,
+// for an HA server, HADegraded.
+func reportHealth(ctx context.Context, c instanceCollector, workload client.Object, pods []rolloutPod, podsErr error,
+	component string, ha bool, readyReplicas, desired int32, conditions *[]keav1alpha1.ConditionStatus,
+	instances *[]keav1alpha1.InstanceStatus) time.Duration {
 	if c.exec == nil || workload == nil {
 		*instances = nil
 		status, reason, msg := readyCondition(readyReplicas, desired, nil)
@@ -433,18 +483,14 @@ func reportInstances(ctx context.Context, c instanceCollector, workload client.O
 		}
 		return 0
 	}
-	collected, err := c.collect(ctx, workload, crName, component)
-	if err != nil {
-		logf.FromContext(ctx).Error(err, "collecting Kea instance status")
-		collected = nil
-	}
+	collected := c.collect(ctx, pods, component)
 	*instances = collected
 	status, reason, msg := readyCondition(readyReplicas, desired, collected)
 	setCondition(conditions, keav1alpha1.ConditionTypeReady, status, reason, msg)
 	if ha {
 		hs, hr, hm := haDegradedCondition(collected)
-		if err != nil {
-			hs, hr, hm = condUnknown, reasonStatusCollectionFailed, truncate(err.Error())
+		if podsErr != nil {
+			hs, hr, hm = condUnknown, reasonStatusCollectionFailed, truncate(podsErr.Error())
 		}
 		setCondition(conditions, keav1alpha1.ConditionTypeHADegraded, hs, hr, hm)
 	} else {

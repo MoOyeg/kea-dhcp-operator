@@ -41,7 +41,8 @@ package resources
 //     starting Kea (#22).
 //   - 6: the DHCPv4, DHCPv6 and DHCP-DDNS containers get startup, liveness
 //     and readiness probes against a loopback probe control socket, which
-//     the rendered configuration gains (see internal/health).
+//     the rendered configuration gains (see internal/health), and report
+//     the end of Kea's log as their termination message when Kea fails.
 const TemplateRevision = "6"
 
 // LegacyTemplateRevision is the revision of workloads created before the

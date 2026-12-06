@@ -106,6 +106,8 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	configJSON, storage, err := renderDhcp6(renderer, server)
 	if err != nil {
 		changed := markConfigInvalid(&server.Status.Conditions, "RenderError", err.Error())
+		markNotApplied(&server.Status.Conditions, server.Generation, reasonConfigurationInvalid,
+			"The operator rejected the configuration; see the ConfigurationValid condition")
 		server.Status.Phase = keav1alpha1.PhaseError
 		if statusErr := r.Status().Update(ctx, server); statusErr != nil {
 			logger.Error(statusErr, "failed to update status after config render error")
@@ -391,7 +393,7 @@ func (r *KeaDhcp6ServerReconciler) updateDhcp6Status(ctx context.Context, server
 		reader = r.Client
 	}
 	recheck := reportInstances(ctx, instanceCollector{reader: reader, exec: r.Exec, now: time.Now}, workload,
-		server.Name, component, server.Spec.HighAvailability != nil, readyReplicas, *replicas,
+		server.Name, component, server.Spec.HighAvailability != nil, server.Generation, readyReplicas, *replicas,
 		&server.Status.Conditions, &server.Status.Instances)
 	setPhaseAndProgress(&server.Status.Conditions, &server.Status.Phase)
 

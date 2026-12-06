@@ -50,11 +50,18 @@ const (
 // withKeaProbes adds the startup, liveness and readiness probes to the Kea
 // container of a component that has a probe control socket (all but the
 // deprecated Control Agent).
+//
+// It also makes the end of Kea's log the container's termination message
+// when Kea exits with an error. Kea logs to standard output by default and
+// names the reason it rejected a configuration in its last lines; the
+// operator quotes it in the ConfigurationApplied condition without needing
+// to read pod logs.
 func withKeaProbes(c *corev1.Container, component string) {
 	port := health.Port(component)
 	if port == 0 {
 		return
 	}
+	c.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
 	exec := func(cmd []string, timeout, period, failures int32) *corev1.Probe {
 		return &corev1.Probe{
 			ProbeHandler:     corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: cmd}},

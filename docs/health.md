@@ -101,11 +101,63 @@ status:
 | `Unknown` | `StatusCollectionDenied` or `StatusCollectionFailed` | The operator could not collect the status of a running server. It is not reported as degraded. |
 | `Unknown` | `NoHAStatusCollected` | No running server reported HA status. |
 
-These conditions keep three situations apart:
+**`ConfigurationApplied`** (DHCPv4 and DHCPv6 servers) tells whether the pods run the latest configuration. `Ready` cannot tell. During a rollout, and when Kea rejects the new configuration, the pods of the previous revision keep serving with the previous configuration, and `Ready` stays `True` because of them.
+
+| Status | Reason | When |
+|---|---|---|
+| `False` | `RevisionProgressing` | The latest revision is rolling out. The message counts the replicas that run it and are ready, and names the pods of an earlier revision that still serve. |
+| `False` | `RevisionFailed` | A pod of the latest revision failed to start. The message carries Kea's error, for example `DHCP4_INIT_FAIL failed to initialize Kea server: configuration error ... does not match the prefix of a subnet`. It also says which pods of an earlier revision still serve. A Deployment that exceeds its `progressDeadlineSeconds` reports this too. |
+| `True` | `RevisionApplied` | Every replica runs the latest revision and is ready. |
+| `False` | `ConfigurationInvalid`, `CredentialsUnavailable`, `ConfigApplyError`, `ModeChangeRequiresMigration`, `StorageChangeRequiresMigration` | The operator stopped before rolling the generation out. The `ConfigurationValid`, `Ready` or `Degraded` condition says why. |
+| `Unknown` | `StatusCollectionFailed` | The operator could not list the pods. |
+
+**Which generation it describes.** The condition's `observedGeneration` is the generation of the resource it was computed for.
+
+**Which pods belong to the latest revision.** The Deployment or StatefulSet controller decides, not readiness. For a Deployment, the pods of the ReplicaSet that carries the Deployment's current revision. For a StatefulSet, the pods labeled with its `updateRevision`. The message names that revision, for example `Deployment revision 3`.
+
+- **An old ready pod never counts for a newer revision.** Until the workload controller has picked up a new pod template, the condition stays `RevisionProgressing`.
+- **A failure does not carry over.** A pod of a rejected revision that is still crash-looping does not count against the corrected revision that follows it.
+
+**Where Kea's error comes from.** The Kea container reports the end of its log as its termination message when it exits with an error (`terminationMessagePolicy: FallbackToLogsOnError`). The operator quotes the last `ERROR` or `FATAL` line, at most 600 characters, and masks values that follow `password`, `secret` or `token`. With `loggers` that send Kea's log only to a file, the message has the exit code alone; `kubectl logs --previous` shows the rest.
+
+**What a failed revision looks like.** With a pool outside its subnet on a standalone server:
+
+```yaml
+conditions:
+- type: Ready
+  status: "True"
+  reason: DeploymentReady
+- type: ConfigurationValid
+  status: "True"
+  reason: ConfigRendered
+- type: ConfigurationApplied
+  status: "False"
+  reason: RevisionFailed
+  observedGeneration: 2
+  message: >-
+    Deployment revision 2 failed to start: dhcp4-7c9f-x2k4q: the dhcp4 container exited with code 1 (4 restarts):
+    DHCP4_INIT_FAIL failed to initialize Kea server: configuration error using file '/etc/kea/kea-dhcp4.conf': ...
+    does not match the prefix of a subnet: 10.88.0.0/16 to which it is being added (/etc/kea/kea-dhcp4.conf:3:12).
+    Pods of an earlier revision are still serving: dhcp4-5d8b-q7m2c
+```
+
+Fix the spec, and the next revision replaces the failed one: `RevisionProgressing` while its pods start, then `RevisionApplied`.
+
+**Held restarts.** The condition describes the pod template the operator wrote. To keep memfile leases, the operator can hold back a restart and keep the existing template:
+
+- **`RestartPending=True`.** The held change is the new release's pod template. Kea's configuration is unchanged.
+- **`CredentialsRolloutPending=True`.** The held change is a rotated credential. The pods use the new credential once they restart.
+
+`ConfigurationApplied` can be `True` during either hold.
+
+**Polling.** While the condition is not `True`, the operator looks again every 30 seconds, whatever `Ready` says.
+
+These conditions keep four situations apart:
 
 - **The operator could not collect the status.** `HADegraded` is `Unknown`.
 - **A server reports that it lost its peer.** `HADegraded` is `True`, and the message gives the age of the last observation.
 - **A Kea instance is not ready.** `Ready` is `False` with that instance's reason.
+- **The latest configuration is not running.** `ConfigurationApplied` is `False`, and `Ready` still describes the pods that serve.
 
 ## RBAC
 
