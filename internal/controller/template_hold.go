@@ -83,7 +83,7 @@ func podTemplate(obj client.Object) *corev1.PodTemplateSpec {
 // generation). It is also applied when the user approves the restart, or
 // when leases survive restarts (database backend). Changes within the same
 // TemplateRevision, such as a Stork agent token, are never held.
-func decideTemplateHold(existing client.Object, owner metav1.Object, durable bool, configHash, credStamp string) templateHold {
+func decideTemplateHold(existing client.Object, owner metav1.Object, durable bool, hashes configHashes, credStamp string) templateHold {
 	gen := strconv.FormatInt(owner.GetGeneration(), 10)
 	apply := templateHold{revision: resources.TemplateRevision, generation: gen}
 	if existing == nil || durable {
@@ -99,7 +99,7 @@ func decideTemplateHold(existing client.Object, owner metav1.Object, durable boo
 	}
 	tmpl := podTemplate(existing)
 	current := tmpl.Annotations
-	configRoll := current[resources.ConfigHashAnnotation] != configHash
+	configRoll := hashes.changedFrom(current[resources.ConfigHashAnnotation])
 	credRoll := current[resources.CredentialsRevisionAnnotation] != credStamp
 	appliedGen := annotations[resources.AppliedGenerationAnnotation]
 	specChanged := appliedGen != "" && appliedGen != gen
@@ -108,6 +108,23 @@ func decideTemplateHold(existing client.Object, owner metav1.Object, durable boo
 		return apply
 	}
 	return templateHold{keep: tmpl.DeepCopy(), revision: applied, generation: gen, pending: resources.TemplateRevision}
+}
+
+// configHashes are the hashes the configuration a CR describes can carry on
+// a pod template: current, as this release renders it, and preProbe, as
+// template revisions before 6 rendered it, without the probe control socket
+// ("" when not computed). Template revision 6 changes the rendered
+// configuration of every server, so without preProbe an upgrade would look
+// like a configuration change and restart the held memfile pods it must
+// leave alone.
+type configHashes struct {
+	current, preProbe string
+}
+
+// changedFrom reports whether a pod template carrying templateHash runs a
+// different configuration.
+func (h configHashes) changedFrom(templateHash string) bool {
+	return templateHash != h.current && (h.preProbe == "" || templateHash != h.preProbe)
 }
 
 // applyTemplateHold puts a held template back on the desired workload and

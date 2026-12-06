@@ -132,4 +132,71 @@ func TestBundlePermissionsMatchGeneratedRBAC(t *testing.T) {
 	if m := missing(have, want); len(m) > 0 {
 		t.Errorf("the bundle CSV grants permissions the RBAC markers no longer do; %s:\n  %s", fix, strings.Join(m, "\n  "))
 	}
+
+	// The namespaced Roles bound to the manager are the CSV's permissions,
+	// which OLM scopes to the OperatorGroup's target namespaces.
+	nsRoles := []string{"config/rbac/leader_election_role.yaml", "config/rbac/pod_exec_role.yaml"}
+	nsRules := make([]rbacv1.PolicyRule, 0, 4*len(nsRoles))
+	for _, path := range nsRoles {
+		var role rbacv1.Role
+		readYAML(t, path, &role)
+		nsRules = append(nsRules, role.Rules...)
+	}
+	wantNS := grants(nsRules)
+	var nsCSV struct {
+		Spec struct {
+			Install struct {
+				Spec struct {
+					Permissions []struct {
+						ServiceAccountName string              `json:"serviceAccountName"`
+						Rules              []rbacv1.PolicyRule `json:"rules"`
+					} `json:"permissions"`
+				} `json:"spec"`
+			} `json:"install"`
+		} `json:"spec"`
+	}
+	readYAML(t, "bundle/manifests/ocp-kea-dhcp.clusterserviceversion.yaml", &nsCSV)
+	rules = nil
+	for _, p := range nsCSV.Spec.Install.Spec.Permissions {
+		if p.ServiceAccountName == "ocp-kea-dhcp-controller-manager" {
+			rules = append(rules, p.Rules...)
+		}
+	}
+	haveNS := grants(rules)
+	if m := missing(wantNS, haveNS); len(m) > 0 {
+		t.Errorf("the bundle CSV's namespaced permissions lack grants of the namespaced Roles; %s:\n  %s",
+			fix, strings.Join(m, "\n  "))
+	}
+	if m := missing(haveNS, wantNS); len(m) > 0 {
+		t.Errorf("the bundle CSV's namespaced permissions grant more than the namespaced Roles; %s:\n  %s",
+			fix, strings.Join(m, "\n  "))
+	}
+}
+
+// Exec into pods stays a namespaced permission, which OLM scopes to the
+// target namespaces; it must never become a cluster-wide grant.
+func TestPodExecIsNeverClusterWide(t *testing.T) {
+	var managerRole rbacv1.ClusterRole
+	readYAML(t, "config/rbac/role.yaml", &managerRole)
+	var csv struct {
+		Spec struct {
+			Install struct {
+				Spec struct {
+					ClusterPermissions []struct {
+						Rules []rbacv1.PolicyRule `json:"rules"`
+					} `json:"clusterPermissions"`
+				} `json:"spec"`
+			} `json:"install"`
+		} `json:"spec"`
+	}
+	readYAML(t, "bundle/manifests/ocp-kea-dhcp.clusterserviceversion.yaml", &csv)
+	rules := managerRole.Rules
+	for _, p := range csv.Spec.Install.Spec.ClusterPermissions {
+		rules = append(rules, p.Rules...)
+	}
+	for g := range grants(rules) {
+		if g.resource == "pods/exec" || g.resource == "*" || g.resource == "pods/*" {
+			t.Errorf("cluster-wide grant %s", g)
+		}
+	}
 }

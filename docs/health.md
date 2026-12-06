@@ -1,0 +1,138 @@
+# Health probes and status
+
+The operator checks every DHCPv4, DHCPv6 and DHCP-DDNS server in two ways:
+
+- **Pod probes.** The kubelet runs startup, liveness and readiness probes in the Kea container. These checks decide whether a pod is ready and whether its container restarts.
+- **Instance status.** The operator runs Kea's `status-get` command in each Kea pod. It reports the result in the server's status, including how each HA server sees its peer.
+
+Both use a control socket that the operator adds to the rendered configuration. That socket listens only on loopback.
+
+The deprecated Control Agent gets neither.
+
+## The probe control socket
+
+Every rendered DHCPv4, DHCPv6 and DHCP-DDNS configuration has an extra HTTP control socket on `127.0.0.1`. The operator adds it at the end of `control-sockets`, after the socket you configure in `spec.controlSocket`. Your socket stays first, which is where the Stork agent finds it.
+
+| Daemon | Probe port |
+|---|---|
+| DHCPv4 | 9204 |
+| DHCPv6 | 9206 |
+| DHCP-DDNS | 9253 |
+
+Each daemon uses a different port, so a DHCPv4, a DHCPv6 and a DHCP-DDNS server can share a node with `hostNetwork`. The operator rejects a `controlSocket` that would take the probe port on loopback or on a wildcard address, and reports `ConfigurationValid=False` with a message naming the port. Kea itself would fail to start with "Address in use".
+
+With `hostNetwork: true`, loopback is the node's loopback. Any process on the node can reach the socket, and nothing else on the node may already listen on the port.
+
+The socket accepts every Kea command and has no authentication. Only processes in the pod can reach it, or on the node with `hostNetwork`.
+
+## Pod probes
+
+All three probes are `exec` probes running BusyBox `wget` against the probe socket. The Kea 3.0.2 images have no `curl`, and a Kea HTTP control socket only accepts POST, so `httpGet` cannot be used.
+
+| Probe | Passes when | Timing |
+|---|---|---|
+| Startup | Kea answers `status-get` within 12 s | every 5 s, up to 5 minutes |
+| Liveness | Kea answers `status-get` within 12 s | every 15 s; restarts the container after about 1 minute without an answer |
+| Readiness | DHCPv4/DHCPv6: Kea answers, its DHCP sockets are open, and its service is not disabled by a lost database connection or a `dhcp-disable` command. DHCP-DDNS: Kea answers. | every 10 s, waiting 4 s for the answer; not ready after 3 failures |
+
+Liveness checks only the Kea process. Unopened DHCP sockets and a missing HA peer never restart the container. A lost database does not either, with one limit:
+
+- **Kea stops answering while a database reconnect attempt waits.** Kea answers control commands on the thread that also reconnects to the database. While an attempt waits on a database that does not answer at all, Kea answers nothing, then catches up. With all egress blocked on a test cluster, each attempt waited about 10 s on name resolution, so Kea was silent for 10 s out of every 13 s. An attempt that reaches the network but gets no answer waits up to `connect-timeout` (5 s by default).
+- **Liveness waits 12 s for that reason.** In that test (`connect-timeout` 5 s, `reconnect-wait-time` 3 s), a 190-second outage caused one liveness failure and no restart. Keep `lease-database.connect-timeout` and `hosts-database.connect-timeout` under 10 s: with a longer one, four liveness probes in a row can fall inside blocked attempts during a long outage, and the kubelet restarts a Kea that was only waiting. Longer settings were not tested.
+- **Readiness waits only 4 s.** During such an outage its reason alternates between `DatabaseUnavailable` and `KeaNotResponding`. The pod is not ready either way.
+
+Readiness does not depend on the HA peer:
+
+- **Standby and synchronizing servers are ready.** HA disables the service on a server that is waiting or synchronizing, and a hot standby serves no scope. Readiness counts all of these as ready.
+- **Peer Services publish unready pods.** The per-pod Services the HA peers reach each other through set `publishNotReadyAddresses: true`. A pod that is not ready, for example because its database is down, stays reachable by its partner, and two peers never wait on each other to become ready.
+
+A failing readiness probe prints its reason first, for example `DatabaseUnavailable: DHCP service is disabled until the database connection is restored`. The kubelet records that line in the pod's `Unhealthy` event.
+
+A ready pod means Kea is up with its configuration loaded. It does not prove that clients can reach it: broadcasts may not reach the pod's network at all. Test lease allocation separately.
+
+## Instance status
+
+On every reconcile of a `KeaDhcp4Server` or `KeaDhcp6Server`, the operator runs `status-get` in each running Kea pod. It uses a fixed command (`wget`, no shell) through the Kubernetes exec API, and records the result in `status.instances`:
+
+```yaml
+status:
+  instances:
+  - pod: ha-dhcp4-0
+    health: Ready          # Ready, NotReady or Unknown
+    observedTime: "2026-12-06T10:00:00Z"
+    ha:
+      serverName: server1
+      role: primary
+      state: partner-down
+      peerName: server2
+      peerRole: standby
+      peerLastState: unavailable
+      communicationInterrupted: true
+      peerObservationAgeSeconds: 42
+```
+
+**Pod selection.** The operator only execs into pods that its own workload controls: directly for a StatefulSet, or through a ReplicaSet that the Deployment controls. It skips pods whose labels match but which belong to something else.
+
+**`health` and `reason`.** The `reason` field explains a `health` other than `Ready`:
+
+| Reason | Meaning |
+|---|---|
+| `KeaNotRunning` | The Kea container is not running (the message names, for example, `CrashLoopBackOff` and the restart count). The operator does not exec. |
+| `KeaNotResponding` | The container is running, the operator ran the command in it, and Kea did not answer within 4 s (the message carries `wget`'s error, such as `download timed out` or `Connection refused`). A hung Kea shows this until the liveness probe restarts it. |
+| `StatusGetFailed` | Kea answered `status-get` with an error. |
+| `DatabaseUnavailable` | Kea disabled its service after losing a database connection. |
+| `DHCPSocketsNotReady` | Kea has not opened its DHCP sockets (the message includes Kea's errors). |
+| `ServiceDisabled` | The service was disabled with `dhcp-disable`. |
+| `StatusCollectionDenied` | The operator may not exec into the pod. The health is `Unknown`. See [RBAC](#rbac). |
+| `StatusCollectionFailed` | The operator could not run the command in the pod, or could not read the response. The health is `Unknown`. |
+
+**Polling.** HA servers are collected again every 30 seconds, because nothing else tells the operator that HA state changed. Servers that are not ready are also collected every 30 seconds. A ready standalone server is collected only when something changes.
+
+## Conditions
+
+**`Ready`** follows the ready replicas that the readiness probes decide. When some replicas are not ready, the reason names the most basic cause among the instances, in this order: `KeaNotRunning`, `KeaNotResponding`, `StatusGetFailed`, `DatabaseUnavailable`, `DHCPSocketsNotReady`, `ServiceDisabled`. The message lists the affected pods. When there is no specific cause, the reason is `DeploymentProgressing`, as before. An invalid configuration still sets `Ready=False` with the reason `ConfigurationInvalid`.
+
+**`HADegraded`** (HA servers only) is independent of `Ready`. A server that has lost its peer keeps serving, so `Ready` can stay `True` while `HADegraded` is `True`.
+
+| Status | Reason | When |
+|---|---|---|
+| `True` | `PeerCommunicationInterrupted` | A server reports that communication with its peer is interrupted. The message names the server, its HA state, and the age of its last observation of the peer at the collection time. |
+| `False` | `PeersInTouch` | Every server that reported HA status is in touch with its peer. |
+| `Unknown` | `StatusCollectionDenied` or `StatusCollectionFailed` | The operator could not collect the status of a running server. It is not reported as degraded. |
+| `Unknown` | `NoHAStatusCollected` | No running server reported HA status. |
+
+These conditions keep three situations apart:
+
+- **The operator could not collect the status.** `HADegraded` is `Unknown`.
+- **A server reports that it lost its peer.** `HADegraded` is `True`, and the message gives the age of the last observation.
+- **A Kea instance is not ready.** `Ready` is `False` with that instance's reason.
+
+## RBAC
+
+Collecting the instance status needs `create` on `pods/exec`. This grants running any command in the containers wherever the grant applies, so the operator keeps it narrow:
+
+- **Namespaced only.** The grant is a namespaced Role (`config/rbac/pod_exec_role.yaml`) and appears in the CSV's namespaced `permissions`, never in `clusterPermissions`. `test/bundle` enforces this.
+  - **OLM, AllNamespaces install:** OLM grants it in every namespace.
+  - **OLM, OwnNamespace or SingleNamespace install:** OLM grants it only in the target namespace. Kea pods in other namespaces, including the default `kea-system` when it is not the target, report `StatusCollectionDenied`.
+  - **`make deploy`:** The Role exists only in the operator's namespace.
+- **Fixed command.** The operator runs only the fixed `wget` command shown above, and only in pods its workloads control.
+- **The ClusterRole is barely wider.** It only gains `get` on `replicasets`, to check that pods belong to a Deployment.
+
+To collect the status in another namespace without widening the install, bind the Role there:
+
+```bash
+oc create role kea-dhcp-pod-exec --verb=create --resource=pods/exec -n <namespace>
+oc create rolebinding kea-dhcp-pod-exec --role=kea-dhcp-pod-exec \
+  --serviceaccount=<operator-namespace>:ocp-kea-dhcp-controller-manager -n <namespace>
+```
+
+Denied collection changes nothing else: the probes and `Ready` work without it.
+
+## Upgrading to template revision 6
+
+Template revision 6 adds the probes, and the configuration gains the probe socket. On upgrade:
+
+- **Database lease backends:** the workloads move to revision 6 at once, and their pods roll once.
+- **Memfile workloads:** they keep their template, as for every template change, and report `RestartPending=True`. The configuration change from the probe socket is not treated as a reason to restart them. To move them to revision 6, approve the restart as described in [Operator upgrades and memfile leases](crds.md#operator-upgrades-and-memfile-leases), or let the next spec change apply it. Until then:
+  - Their pods have no probes, and `Ready` is decided as before, from the running containers.
+  - Their pods have no probe socket, so the operator does not exec into them. `status.instances` stays empty, and an HA server reports `HADegraded=Unknown` with reason `RestartPending`.

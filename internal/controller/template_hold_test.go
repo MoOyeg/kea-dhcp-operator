@@ -220,7 +220,7 @@ func TestDecideTemplateHold(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			h := decideTemplateHold(tc.existing, owner, tc.durable, tc.configHash, "")
+			h := decideTemplateHold(tc.existing, owner, tc.durable, configHashes{current: tc.configHash}, "")
 			if held := h.keep != nil; held != tc.wantHeld {
 				t.Errorf("held = %v, want %v (%+v)", held, tc.wantHeld, h)
 			}

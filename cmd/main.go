@@ -195,21 +195,31 @@ func main() {
 		setupLog.Info("ensured kea-dhcp SCC and ClusterRole")
 	}
 
+	// Collects the Kea pods' status-get for the DHCP servers' status.
+	podExec, err := controller.NewPodExecutor(mgr.GetConfig())
+	if err != nil {
+		setupLog.Error(err, "unable to create the pod exec client")
+		os.Exit(1)
+	}
+
 	if err = (&controller.KeaDhcp4ServerReconciler{
 		Client:      mgr.GetClient(),
 		APIReader:   mgr.GetAPIReader(),
 		Scheme:      mgr.GetScheme(),
 		Recorder:    mgr.GetEventRecorderFor("keadhcp4server-controller"),
 		IsOpenShift: isOpenShift,
+		Exec:        podExec,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "KeaDhcp4Server")
 		os.Exit(1)
 	}
 	if err = (&controller.KeaDhcp6ServerReconciler{
 		Client:      mgr.GetClient(),
+		APIReader:   mgr.GetAPIReader(),
 		Scheme:      mgr.GetScheme(),
 		Recorder:    mgr.GetEventRecorderFor("keadhcp6server-controller"),
 		IsOpenShift: isOpenShift,
+		Exec:        podExec,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "KeaDhcp6Server")
 		os.Exit(1)

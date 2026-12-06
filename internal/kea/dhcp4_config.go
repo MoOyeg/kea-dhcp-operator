@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
+	"github.com/openshift/ocp-kea-dhcp/internal/health"
 )
 
 // DBCredentials holds resolved database credentials from a Secret.
@@ -38,6 +39,9 @@ type Dhcp4ConfigRenderer struct {
 	HostsDBCreds DBCredentials
 	// HostsDBsCreds holds resolved credentials for each hosts-databases entry (by index).
 	HostsDBsCreds []DBCredentials
+	// OmitProbeSocket renders the configuration as template revisions before
+	// 6 did, without the probe control socket; see renderControlSockets.
+	OmitProbeSocket bool
 }
 
 // NewDhcp4ConfigRenderer creates a new Dhcp4ConfigRenderer.
@@ -147,10 +151,10 @@ func (r *Dhcp4ConfigRenderer) renderJSONInternal(serverNameOverride string) ([]b
 		dhcp4["hooks-libraries"] = hooks
 	}
 
-	// Render the control socket. Unix sockets don't conflict with the HA
+	// Render the control sockets. Unix sockets don't conflict with the HA
 	// http-dedicated-listener and are needed for stork-agent monitoring.
-	if cs := renderControlSocket(s.ControlSocket); cs != nil {
-		dhcp4["control-socket"] = cs
+	if err := renderControlSockets(dhcp4, s.ControlSocket, health.PortDhcp4, r.OmitProbeSocket); err != nil {
+		return nil, err
 	}
 
 	// Loggers

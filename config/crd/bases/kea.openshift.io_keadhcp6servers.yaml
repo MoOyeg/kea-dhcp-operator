@@ -3504,6 +3504,70 @@ spec:
               configMapRef:
                 description: Name of the ConfigMap holding the rendered Kea configuration.
                 type: string
+              instances:
+                description: What each Kea pod reported to the operator, ordered by
+                  pod name.
+                items:
+                  description: |-
+                    InstanceStatus is what the operator observed in one Kea pod, from Kea's
+                    status-get command run in the pod.
+                  properties:
+                    ha:
+                      description: HA state this server reported, for an HA server.
+                      properties:
+                        communicationInterrupted:
+                          description: |-
+                            Whether this server reports that communication with its peer is
+                            interrupted.
+                          type: boolean
+                        peerLastState:
+                          type: string
+                        peerName:
+                          description: The peer's name and role, and its state as
+                            this server last saw it.
+                          type: string
+                        peerObservationAgeSeconds:
+                          description: |-
+                            Age in seconds, at ObservedTime, of this server's last observation of
+                            its peer (Kea's "age").
+                          format: int64
+                          type: integer
+                        peerRole:
+                          type: string
+                        role:
+                          type: string
+                        serverName:
+                          description: |-
+                            This server's HA name, role and state (for example hot-standby,
+                            load-balancing, partner-down, waiting).
+                          type: string
+                        state:
+                          type: string
+                      required:
+                      - communicationInterrupted
+                      type: object
+                    health:
+                      description: |-
+                        Ready, NotReady, or Unknown when the operator could not collect the
+                        status (see Reason).
+                      type: string
+                    message:
+                      description: Human-readable detail when Health is not Ready.
+                      type: string
+                    observedTime:
+                      description: When the status was collected (RFC 3339).
+                      type: string
+                    pod:
+                      description: Name of the pod.
+                      type: string
+                    reason:
+                      description: Machine-readable reason when Health is not Ready.
+                      type: string
+                  required:
+                  - health
+                  - pod
+                  type: object
+                type: array
               observedGeneration:
                 description: The generation last observed by the controller.
                 format: int64

@@ -55,6 +55,12 @@ rules:
   - update
   - watch
 - apiGroups:
+  - apps
+  resources:
+  - replicasets
+  verbs:
+  - get
+- apiGroups:
   - kea.openshift.io
   resources:
   - keacontrolagents

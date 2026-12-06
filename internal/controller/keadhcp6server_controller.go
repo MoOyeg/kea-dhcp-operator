@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"time"
 
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -40,9 +42,14 @@ import (
 // KeaDhcp6ServerReconciler reconciles a KeaDhcp6Server object.
 type KeaDhcp6ServerReconciler struct {
 	client.Client
+	// APIReader reads without the manager's cache, which only holds Stork
+	// agent pods. Nil falls back to the client.
+	APIReader   client.Reader
 	Scheme      *runtime.Scheme
 	IsOpenShift bool
 	Recorder    record.EventRecorder
+	// Exec runs status-get in the Kea pods for their status; nil skips it.
+	Exec PodExecutor
 }
 
 // +kubebuilder:rbac:groups=kea.openshift.io,resources=keadhcp6servers,verbs=get;list;watch;create;update;patch;delete
@@ -158,9 +165,15 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	rollout := decideCredentialRollout(existing, credRevision, configHash, durable,
+	// The configuration as earlier template revisions rendered it, so that
+	// the probe control socket alone does not restart held pods.
+	hashes := configHashes{current: configHash}
+	if existing != nil && !durable {
+		hashes.preProbe = dhcp6PreProbeHash(renderer, server)
+	}
+	rollout := decideCredentialRollout(existing, credRevision, hashes, durable,
 		server.Annotations[resources.ApproveCredentialRolloutAnnotation])
-	hold := decideTemplateHold(existing, server, durable, configHash, rollout.stamp)
+	hold := decideTemplateHold(existing, server, durable, hashes, rollout.stamp)
 	reportRestartPending(&server.Status.Conditions, hold)
 	reportCredentialRollout(&server.Status.Conditions, rollout)
 	pp.podAnnotations = withCredentialsRevision(pp.podAnnotations, rollout.stamp)
@@ -213,12 +226,13 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 9. Update status.
-	if err := r.updateDhcp6Status(ctx, server, component, configHash, replicas); err != nil {
+	recheck, err := r.updateDhcp6Status(ctx, server, component, configHash, replicas)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
 	r.Recorder.Event(server, corev1.EventTypeNormal, "Reconciled", "Successfully reconciled KeaDhcp6Server")
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: recheck}, nil
 }
 
 // dhcp6PodParams holds resolved pod-level parameters for the Deployment builder.
@@ -349,8 +363,9 @@ func (r *KeaDhcp6ServerReconciler) reconcileDhcp6StorkMonitoring(ctx context.Con
 	return nil
 }
 
-// updateDhcp6Status updates the CR status (replicas, hash, conditions, phase).
-func (r *KeaDhcp6ServerReconciler) updateDhcp6Status(ctx context.Context, server *keav1alpha1.KeaDhcp6Server, component, configHash string, replicas *int32) error {
+// updateDhcp6Status updates the CR status (replicas, hash, conditions, phase,
+// instances) and returns how soon to collect the instances' status again.
+func (r *KeaDhcp6ServerReconciler) updateDhcp6Status(ctx context.Context, server *keav1alpha1.KeaDhcp6Server, component, configHash string, replicas *int32) (time.Duration, error) {
 	currentDeploy := &appsv1.Deployment{}
 	var readyReplicas int32
 	deployKey := types.NamespacedName{
@@ -367,27 +382,31 @@ func (r *KeaDhcp6ServerReconciler) updateDhcp6Status(ctx context.Context, server
 	server.Status.ObservedGeneration = server.Generation
 	clearDegraded(&server.Status.Conditions)
 
-	if readyReplicas > 0 && readyReplicas == *replicas {
-		server.Status.Phase = keav1alpha1.PhaseRunning
-		setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeReady, "True", "DeploymentReady", "All replicas are ready")
-		setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeProgressing, "False", "DeploymentComplete", "Deployment is complete")
-	} else {
-		server.Status.Phase = keav1alpha1.PhaseProgressing
-		setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeReady, "False", "DeploymentProgressing",
-			fmt.Sprintf("%d/%d replicas ready", readyReplicas, *replicas))
-		setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeProgressing, "True", "DeploymentProgressing", "Waiting for replicas")
+	var workload client.Object
+	if currentDeploy.UID != "" {
+		workload = currentDeploy
 	}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	recheck := reportInstances(ctx, instanceCollector{reader: reader, exec: r.Exec, now: time.Now}, workload,
+		server.Name, component, server.Spec.HighAvailability != nil, readyReplicas, *replicas,
+		&server.Status.Conditions, &server.Status.Instances)
+	setPhaseAndProgress(&server.Status.Conditions, &server.Status.Phase)
 
 	if err := r.Status().Update(ctx, server); err != nil {
-		return fmt.Errorf("updating status: %w", err)
+		return 0, fmt.Errorf("updating status: %w", err)
 	}
-	return nil
+	return recheck, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *KeaDhcp6ServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&keav1alpha1.KeaDhcp6Server{}).
+		// Not on status-only updates: the status carries the time of each
+		// collection, and every write would otherwise collect again at once.
+		For(&keav1alpha1.KeaDhcp6Server{}, builder.WithPredicates(specOrMetadataChanged())).
 		Owns(&appsv1.Deployment{}).
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&corev1.ConfigMap{}).

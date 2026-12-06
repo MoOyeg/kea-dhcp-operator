@@ -194,7 +194,8 @@ func TestHAControlSocketCollisionMatchesKea(t *testing.T) {
 			if err := json.Unmarshal(data, &cfg); err != nil {
 				t.Fatal(err)
 			}
-			cfg["Dhcp4"]["control-socket"] = renderControlSocket(cs)
+			// The user's socket is the first of control-sockets.
+			cfg["Dhcp4"]["control-sockets"].([]interface{})[0] = renderControlSocket(cs)
 			if data, err = json.Marshal(cfg); err != nil {
 				t.Fatal(err)
 			}

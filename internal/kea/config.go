@@ -352,7 +352,7 @@ func renderControlSocket(cs *keav1alpha1.ControlSocket) map[string]interface{} {
 		return nil
 	}
 	csm := map[string]interface{}{
-		"socket-type": cs.SocketType,
+		keySocketType: cs.SocketType,
 	}
 	setIfNotEmpty(csm, "socket-name", cs.SocketName)
 	setIfNotNil(csm, "socket-port", cs.SocketPort)

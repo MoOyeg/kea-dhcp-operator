@@ -717,6 +717,21 @@ const (
 	// ConditionTypeDeprecated is True on a resource kind the operator will
 	// stop supporting; the message says what to use instead.
 	ConditionTypeDeprecated = "Deprecated"
+
+	// ConditionTypeHADegraded is reported by HA servers: True when a server
+	// reports that communication with its HA peer is interrupted (the
+	// message gives the age of its last observation of the peer), False
+	// when every server is in touch with its peer, and Unknown when the
+	// operator could not collect the servers' status. It is independent of
+	// Ready: a server that lost its peer keeps serving.
+	ConditionTypeHADegraded = "HADegraded"
+)
+
+// Instance health values.
+const (
+	InstanceHealthReady    = "Ready"
+	InstanceHealthNotReady = "NotReady"
+	InstanceHealthUnknown  = "Unknown"
 )
 
 const (
@@ -766,6 +781,59 @@ type ComponentStatus struct {
 	// SHA-256 hash of the current rendered configuration.
 	// +optional
 	ConfigHash string `json:"configHash,omitempty"`
+}
+
+// InstanceStatus is what the operator observed in one Kea pod, from Kea's
+// status-get command run in the pod.
+type InstanceStatus struct {
+	// Name of the pod.
+	Pod string `json:"pod"`
+
+	// Ready, NotReady, or Unknown when the operator could not collect the
+	// status (see Reason).
+	Health string `json:"health"`
+
+	// Machine-readable reason when Health is not Ready.
+	// +optional
+	Reason string `json:"reason,omitempty"`
+
+	// Human-readable detail when Health is not Ready.
+	// +optional
+	Message string `json:"message,omitempty"`
+
+	// When the status was collected (RFC 3339).
+	// +optional
+	ObservedTime string `json:"observedTime,omitempty"`
+
+	// HA state this server reported, for an HA server.
+	// +optional
+	HA *InstanceHAStatus `json:"ha,omitempty"`
+}
+
+// InstanceHAStatus is an HA server's view of itself and of its peer.
+type InstanceHAStatus struct {
+	// This server's HA name, role and state (for example hot-standby,
+	// load-balancing, partner-down, waiting).
+	ServerName string `json:"serverName,omitempty"`
+	Role       string `json:"role,omitempty"`
+	State      string `json:"state,omitempty"`
+
+	// The peer's name and role, and its state as this server last saw it.
+	// +optional
+	PeerName string `json:"peerName,omitempty"`
+	// +optional
+	PeerRole string `json:"peerRole,omitempty"`
+	// +optional
+	PeerLastState string `json:"peerLastState,omitempty"`
+
+	// Whether this server reports that communication with its peer is
+	// interrupted.
+	CommunicationInterrupted bool `json:"communicationInterrupted"`
+
+	// Age in seconds, at ObservedTime, of this server's last observation of
+	// its peer (Kea's "age").
+	// +optional
+	PeerObservationAgeSeconds *int64 `json:"peerObservationAgeSeconds,omitempty"`
 }
 
 // ConditionStatus mirrors metav1.Condition for embedding in status.

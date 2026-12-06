@@ -1,0 +1,22 @@
+# Lets the operator run Kea's status-get in the Kea pods (a fixed wget
+# against the loopback probe socket, no shell) to report each instance's
+# health and HA state. It is a namespaced Role on purpose: OLM installs it in
+# the OperatorGroup's target namespaces (cluster-wide only for an
+# AllNamespaces install), and a kustomize install only in the operator's own
+# namespace. Where it does not apply, the status reports the collection as
+# denied (Unknown) and nothing else changes. Bind it in other namespaces to
+# extend it; see docs/health.md.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/name: ocp-kea-dhcp
+    app.kubernetes.io/managed-by: kustomize
+  name: pod-exec-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - pods/exec
+  verbs:
+  - create

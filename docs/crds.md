@@ -242,6 +242,8 @@ Before approving, [preserve the leases](ha.md#preserving-memfile-leases) if they
 - Workloads with a database lease backend move to revision 5 at once. Their pods roll once.
 - Memfile workloads keep their old template and report `RestartPending=True`, so they stay exposed to the crash loop until they move to revision 5. Approve the restart (after preserving the leases if they matter), or let the next spec or configuration change apply it. Until then, recover a pod that loops with `DHCP4_ALREADY_RUNNING` by deleting it.
 
+**Template revision 6 (health probes).** The DHCPv4, DHCPv6 and DHCP-DDNS containers get startup, liveness and readiness probes, and the rendered configuration gains a loopback probe control socket; see [Health probes and status](health.md). Database-backed workloads roll once. Memfile workloads keep their template and report `RestartPending=True`; the configuration change from the probe socket alone does not restart them.
+
 Upgrading the operator never restarts pods to start tracking credentials: workloads created by an earlier release adopt their current revision, recorded on the Deployment or StatefulSet object, without a pod template change. A Secret rotated before the upgrade is therefore not detected until it changes again.
 
 To rotate a database password: create the new credential in the database (MySQL can keep both passwords with `RETAIN CURRENT PASSWORD`), update the Secret, wait for the pods to roll or approve the pending revision, then revoke the old credential.

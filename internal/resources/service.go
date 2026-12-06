@@ -160,6 +160,11 @@ func BuildPerPodService(p ServiceParams, ordinal int) *corev1.Service {
 			Selector: map[string]string{
 				"statefulset.kubernetes.io/pod-name": podName,
 			},
+			// HA peers reach each other through these Services. Readiness
+			// does not depend on the peer, but a pod that is not ready (its
+			// database is down, say) must stay reachable to its partner,
+			// which would otherwise see it as down and take over its scope.
+			PublishNotReadyAddresses: true,
 			Ports: []corev1.ServicePort{
 				{
 					Name:       p.Component,

@@ -244,7 +244,7 @@ func (r *KeaControlAgentReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	if readyReplicas > 0 && readyReplicas == *replicas {
 		agent.Status.Phase = keav1alpha1.PhaseRunning
-		setCondition(&agent.Status.Conditions, keav1alpha1.ConditionTypeReady, "True", "DeploymentReady", "All replicas are ready")
+		setCondition(&agent.Status.Conditions, keav1alpha1.ConditionTypeReady, "True", reasonDeploymentReady, "All replicas are ready")
 		setCondition(&agent.Status.Conditions, keav1alpha1.ConditionTypeProgressing, "False", "DeploymentComplete", "Deployment is complete")
 	} else {
 		agent.Status.Phase = keav1alpha1.PhaseProgressing

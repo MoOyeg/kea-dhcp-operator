@@ -139,7 +139,7 @@ func TestDhcp4FullConfig(t *testing.T) {
 	for _, key := range []string{
 		"interfaces-config", "valid-lifetime", "renew-timer", "rebind-timer",
 		"authoritative", "server-tag", testLeaseDatabaseK, "subnet4",
-		"option-data", "loggers", "control-socket",
+		"option-data", "loggers", testControlSocketsK,
 	} {
 		if _, ok := dhcp4[key]; !ok {
 			t.Errorf("expected key %q to be present in full config", key)

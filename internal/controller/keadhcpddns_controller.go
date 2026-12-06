@@ -235,7 +235,7 @@ func (r *KeaDhcpDdnsReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	if readyReplicas > 0 && readyReplicas == *replicas {
 		ddns.Status.Phase = keav1alpha1.PhaseRunning
-		setCondition(&ddns.Status.Conditions, keav1alpha1.ConditionTypeReady, "True", "DeploymentReady", "All replicas are ready")
+		setCondition(&ddns.Status.Conditions, keav1alpha1.ConditionTypeReady, "True", reasonDeploymentReady, "All replicas are ready")
 		setCondition(&ddns.Status.Conditions, keav1alpha1.ConditionTypeProgressing, "False", "DeploymentComplete", "Deployment is complete")
 	} else {
 		ddns.Status.Phase = keav1alpha1.PhaseProgressing

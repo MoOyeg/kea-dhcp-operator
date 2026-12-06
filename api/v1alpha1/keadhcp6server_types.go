@@ -445,6 +445,10 @@ type KeaDhcp6ServerSpec struct {
 // KeaDhcp6ServerStatus defines the observed state of KeaDhcp6Server.
 type KeaDhcp6ServerStatus struct {
 	ComponentStatus `json:",inline"`
+
+	// What each Kea pod reported to the operator, ordered by pod name.
+	// +optional
+	Instances []InstanceStatus `json:"instances,omitempty"`
 }
 
 // +kubebuilder:object:root=true

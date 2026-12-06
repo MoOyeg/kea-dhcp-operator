@@ -39,7 +39,7 @@ import (
 // wasReady is the status an object had while its earlier configuration ran.
 func wasReady() []keav1alpha1.ConditionStatus {
 	return []keav1alpha1.ConditionStatus{
-		{Type: keav1alpha1.ConditionTypeReady, Status: condTrue, Reason: "DeploymentReady"},
+		{Type: keav1alpha1.ConditionTypeReady, Status: condTrue, Reason: reasonDeploymentReady},
 		{Type: keav1alpha1.ConditionTypeConfigValid, Status: condTrue, Reason: "ConfigRendered"},
 	}
 }
@@ -285,7 +285,7 @@ func TestInvalidSpecClearsReadyAndRecovers(t *testing.T) {
 			if err := tc.reconcil(c); err != nil {
 				t.Fatalf("reconcile with ready replicas: %v", err)
 			}
-			if r := readyOf(t, c, tc.obj, tc.conds); r == nil || r.Status != condTrue || r.Reason != "DeploymentReady" {
+			if r := readyOf(t, c, tc.obj, tc.conds); r == nil || r.Status != condTrue || r.Reason != reasonDeploymentReady {
 				t.Fatalf("fixed, replicas ready: Ready = %+v, want True/DeploymentReady", r)
 			}
 		})

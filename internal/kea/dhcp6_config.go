@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
+	"github.com/openshift/ocp-kea-dhcp/internal/health"
 )
 
 // Dhcp6ConfigRenderer renders a Kea DHCPv6 JSON configuration from a KeaDhcp6ServerSpec.
@@ -32,6 +33,9 @@ type Dhcp6ConfigRenderer struct {
 	HostsDBCreds DBCredentials
 	// HostsDBsCreds holds resolved credentials for each hosts-databases entry (by index).
 	HostsDBsCreds []DBCredentials
+	// OmitProbeSocket renders the configuration as template revisions before
+	// 6 did, without the probe control socket; see renderControlSockets.
+	OmitProbeSocket bool
 }
 
 // NewDhcp6ConfigRenderer creates a new Dhcp6ConfigRenderer.
@@ -151,10 +155,10 @@ func (r *Dhcp6ConfigRenderer) renderJSONInternal(serverNameOverride string) ([]b
 		dhcp6["hooks-libraries"] = hooks
 	}
 
-	// Render the control socket. Unix sockets don't conflict with the HA
+	// Render the control sockets. Unix sockets don't conflict with the HA
 	// http-dedicated-listener and are needed for stork-agent monitoring.
-	if cs := renderControlSocket(s.ControlSocket); cs != nil {
-		dhcp6["control-socket"] = cs
+	if err := renderControlSockets(dhcp6, s.ControlSocket, health.PortDhcp6, r.OmitProbeSocket); err != nil {
+		return nil, err
 	}
 
 	// Loggers

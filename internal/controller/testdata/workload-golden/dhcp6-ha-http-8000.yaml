@@ -3,7 +3,7 @@
 metadata:
   annotations:
     kea.openshift.io/applied-generation: "0"
-    kea.openshift.io/template-revision: "5"
+    kea.openshift.io/template-revision: "6"
   labels:
     app.kubernetes.io/component: dhcp6
     app.kubernetes.io/instance: ha-test
@@ -32,7 +32,7 @@ spec:
   template:
     metadata:
       annotations:
-        kea.openshift.io/config-hash: 32a859f0edd859a5
+        kea.openshift.io/config-hash: 345c8c54ba0be51e
       labels:
         app.kubernetes.io/component: dhcp6
         app.kubernetes.io/instance: ha-test
@@ -47,7 +47,40 @@ spec:
         - chmod 750 /var/run/kea; rm -f /var/run/kea/*.pid; exec /usr/sbin/kea-dhcp6
           -c /etc/kea/kea-dhcp6.conf
         image: docker.cloudsmith.io/isc/docker/kea-dhcp6:3.0.2
+        livenessProbe:
+          exec:
+            command:
+            - wget
+            - -q
+            - -O
+            - /dev/null
+            - -T
+            - "12"
+            - --header
+            - 'Content-Type: application/json'
+            - --post-data
+            - '{"command":"status-get"}'
+            - http://127.0.0.1:9206/
+          failureThreshold: 4
+          periodSeconds: 15
+          successThreshold: 1
+          timeoutSeconds: 13
         name: dhcp6
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - |-
+              s=$('wget' '-q' '-O' '-' '-T' '4' '--header' 'Content-Type: application/json' '--post-data' '{"command":"status-get"}' 'http://127.0.0.1:9206/' 2>&1) || { echo 'KeaNotResponding: no answer to status-get on http://127.0.0.1:9206/: '"$s"; exit 1; }
+              case "$s" in *'"result": 0'*) ;; *) echo 'StatusGetFailed: '"$s"; exit 1;; esac
+              case "$s" in *'"status": "ready"'*) ;; *) echo 'DHCPSocketsNotReady: the DHCP sockets are not open'; exit 1;; esac
+              case "$s" in *'"disabled-by-db-connection": [  ]'*) ;; *) echo 'DatabaseUnavailable: DHCP service is disabled until the database connection is restored'; exit 1;; esac
+              case "$s" in *'"disabled-by-user": false'*) ;; *) echo 'ServiceDisabled: DHCP service was disabled by a dhcp-disable command'; exit 1;; esac
+          failureThreshold: 3
+          periodSeconds: 10
+          successThreshold: 1
+          timeoutSeconds: 5
         resources: {}
         securityContext:
           capabilities:
@@ -56,6 +89,24 @@ spec:
             - NET_BIND_SERVICE
             drop:
             - ALL
+        startupProbe:
+          exec:
+            command:
+            - wget
+            - -q
+            - -O
+            - /dev/null
+            - -T
+            - "12"
+            - --header
+            - 'Content-Type: application/json'
+            - --post-data
+            - '{"command":"status-get"}'
+            - http://127.0.0.1:9206/
+          failureThreshold: 60
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 13
         volumeMounts:
         - mountPath: /etc/kea
           name: kea-config
@@ -112,10 +163,17 @@ data:
   kea-dhcp6.conf: |-
     {
       "Dhcp6": {
-        "control-socket": {
-          "socket-port": 8000,
-          "socket-type": "http"
-        },
+        "control-sockets": [
+          {
+            "socket-port": 8000,
+            "socket-type": "http"
+          },
+          {
+            "socket-address": "127.0.0.1",
+            "socket-port": 9206,
+            "socket-type": "http"
+          }
+        ],
         "hooks-libraries": [
           {
             "library": "/usr/lib/kea/hooks/libdhcp_lease_cmds.so"

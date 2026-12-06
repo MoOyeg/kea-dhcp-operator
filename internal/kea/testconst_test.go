@@ -29,6 +29,7 @@ const (
 	testLeaseDBName      = "kea_leases"
 	testSeverityInfo     = "INFO"
 	testHooksLibrariesK  = "hooks-libraries"
+	testControlSocketsK  = "control-sockets"
 	testLeaseDatabaseK   = "lease-database"
 	testLoopbackIP       = "127.0.0.1"
 	testCtrlSocketPath   = "/run/kea/kea4-ctrl-socket"

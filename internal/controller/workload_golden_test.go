@@ -143,8 +143,8 @@ func dumpWorkload(t *testing.T, obj client.Object) []byte {
 	for i := range deps.Items {
 		deps.Items[i].Status = appsv1.DeploymentStatus{}
 	}
-	add("StatefulSet", objs(len(sts.Items), func(i int) client.Object { return &sts.Items[i] }))
-	add("Deployment", objs(len(deps.Items), func(i int) client.Object { return &deps.Items[i] }))
+	add(kindStatefulSet, objs(len(sts.Items), func(i int) client.Object { return &sts.Items[i] }))
+	add(kindDeployment, objs(len(deps.Items), func(i int) client.Object { return &deps.Items[i] }))
 	add("Service", objs(len(svcs.Items), func(i int) client.Object { return &svcs.Items[i] }))
 	add("ConfigMap", objs(len(cms.Items), func(i int) client.Object { return &cms.Items[i] }))
 	add("Secret", objs(len(secrets.Items), func(i int) client.Object { return &secrets.Items[i] }))

@@ -54,7 +54,7 @@ func TestCtrlAgentMinimalConfig(t *testing.T) {
 	}
 
 	// Should not have optional sections
-	for _, key := range []string{"control-sockets", "authentication", testHooksLibrariesK} {
+	for _, key := range []string{testControlSocketsK, "authentication", testHooksLibrariesK} {
 		if _, ok := agent[key]; ok {
 			t.Errorf("expected key %q not to be set in minimal config", key)
 		}
@@ -77,7 +77,7 @@ func TestCtrlAgentWithControlSockets(t *testing.T) {
 				SocketName: "/run/kea/kea6-ctrl-socket",
 			},
 			D2: &keav1alpha1.ControlSocket{
-				SocketType: "http",
+				SocketType: testSocketTypeHTTP,
 				SocketPort: &d2Port,
 			},
 		},
@@ -95,7 +95,7 @@ func TestCtrlAgentWithControlSockets(t *testing.T) {
 	}
 
 	agent := root["Control-agent"].(map[string]interface{})
-	sockets, ok := agent["control-sockets"].(map[string]interface{})
+	sockets, ok := agent[testControlSocketsK].(map[string]interface{})
 	if !ok {
 		t.Fatal("expected control-sockets in config")
 	}
@@ -126,7 +126,7 @@ func TestCtrlAgentWithControlSockets(t *testing.T) {
 	if !ok {
 		t.Fatal("expected d2 control socket")
 	}
-	if d2Sock["socket-type"] != "http" {
+	if d2Sock["socket-type"] != testSocketTypeHTTP {
 		t.Errorf("expected d2 socket-type 'http', got %v", d2Sock["socket-type"])
 	}
 	if int32(d2Sock["socket-port"].(float64)) != 8003 {

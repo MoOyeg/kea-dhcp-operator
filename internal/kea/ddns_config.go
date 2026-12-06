@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
+	"github.com/openshift/ocp-kea-dhcp/internal/health"
 )
 
 // DdnsConfigRenderer renders a Kea DHCP-DDNS (D2) JSON configuration
@@ -29,6 +30,9 @@ type DdnsConfigRenderer struct {
 	// ResolvedTSIGSecrets maps TSIG key name to the resolved secret value
 	// from SecretRef.
 	ResolvedTSIGSecrets map[string]string
+	// OmitProbeSocket renders the configuration as template revisions before
+	// 6 did, without the probe control socket; see renderControlSockets.
+	OmitProbeSocket bool
 }
 
 // NewDdnsConfigRenderer creates a new DdnsConfigRenderer.
@@ -79,9 +83,9 @@ func (r *DdnsConfigRenderer) RenderJSON() ([]byte, error) {
 		ddns["reverse-ddns"] = r.renderDDNSConfig(s.ReverseDDNS)
 	}
 
-	// Control socket
-	if cs := renderControlSocket(s.ControlSocket); cs != nil {
-		ddns["control-socket"] = cs
+	// Control sockets
+	if err := renderControlSockets(ddns, s.ControlSocket, health.PortDdns, r.OmitProbeSocket); err != nil {
+		return nil, err
 	}
 
 	// Hooks libraries

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -50,6 +52,8 @@ type KeaDhcp4ServerReconciler struct {
 	Scheme      *runtime.Scheme
 	Recorder    record.EventRecorder
 	IsOpenShift bool
+	// Exec runs status-get in the Kea pods for their status; nil skips it.
+	Exec PodExecutor
 }
 
 // +kubebuilder:rbac:groups=kea.openshift.io,resources=keadhcp4servers,verbs=get;list;watch;create;update;patch;delete
@@ -171,13 +175,19 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	rollout := decideCredentialRollout(existing, credRevision, configHash, durable,
+	// The configuration as earlier template revisions rendered it, so that
+	// the probe control socket alone does not restart held pods.
+	hashes := configHashes{current: configHash}
+	if existing != nil && !durable {
+		hashes.preProbe = dhcp4PreProbeHash(renderer, server, *replicas, haEnabled)
+	}
+	rollout := decideCredentialRollout(existing, credRevision, hashes, durable,
 		server.Annotations[resources.ApproveCredentialRolloutAnnotation])
 	reportCredentialRollout(&server.Status.Conditions, rollout)
 	pp.podAnnotations = withCredentialsRevision(pp.podAnnotations, rollout.stamp)
 	pp.appliedCredentials = rollout.applied
 	pp.configFromSecret = credValues != nil
-	pp.templateHold = decideTemplateHold(existing, server, durable, configHash, rollout.stamp)
+	pp.templateHold = decideTemplateHold(existing, server, durable, hashes, rollout.stamp)
 	pp.existing = existing
 	reportRestartPending(&server.Status.Conditions, pp.templateHold)
 
@@ -204,13 +214,14 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 9. Update status.
-	if err := r.updateDhcp4Status(ctx, server, component, configHash, readyReplicas, replicas); err != nil {
+	recheck, err := r.updateDhcp4Status(ctx, server, component, configHash, readyReplicas, replicas, haEnabled)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
 	r.Recorder.Event(server, corev1.EventTypeNormal, "Reconciled", "Successfully reconciled KeaDhcp4Server")
 
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: recheck}, nil
 }
 
 // dhcp4PodParams holds resolved pod-level parameters shared between the HA
@@ -567,8 +578,10 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4StorkMonitoring(ctx context.Con
 	return nil
 }
 
-// updateDhcp4Status updates the CR status (replicas, hash, conditions, phase).
-func (r *KeaDhcp4ServerReconciler) updateDhcp4Status(ctx context.Context, server *keav1alpha1.KeaDhcp4Server, component, configHash string, readyReplicas int32, replicas *int32) error {
+// updateDhcp4Status updates the CR status (replicas, hash, conditions, phase,
+// instances) and returns how soon to collect the instances' status again.
+func (r *KeaDhcp4ServerReconciler) updateDhcp4Status(ctx context.Context, server *keav1alpha1.KeaDhcp4Server, component, configHash string,
+	readyReplicas int32, replicas *int32, haEnabled bool) (time.Duration, error) {
 	server.Status.ReadyReplicas = readyReplicas
 	server.Status.ConfigHash = configHash
 	server.Status.ConfigMapRef = resources.ConfigMapName(server.Name, component)
@@ -578,21 +591,19 @@ func (r *KeaDhcp4ServerReconciler) updateDhcp4Status(ctx context.Context, server
 	// Compute NAD addresses from subnet + replica count.
 	server.Status.NADAddresses = computeNADAddresses(nadSubnet(server), int(*replicas))
 
-	if readyReplicas > 0 && readyReplicas == *replicas {
-		server.Status.Phase = keav1alpha1.PhaseRunning
-		setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeReady, "True", "DeploymentReady", "All replicas are ready")
-		setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeProgressing, "False", "DeploymentComplete", "Deployment is complete")
-	} else {
-		server.Status.Phase = keav1alpha1.PhaseProgressing
-		setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeReady, "False", "DeploymentProgressing",
-			fmt.Sprintf("%d/%d replicas ready", readyReplicas, *replicas))
-		setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeProgressing, "True", "DeploymentProgressing", "Waiting for replicas")
+	workload, err := getWorkload(ctx, r.Client,
+		types.NamespacedName{Name: resources.DeploymentName(server.Name, component), Namespace: server.Namespace}, haEnabled)
+	if err != nil {
+		return 0, err
 	}
+	recheck := reportInstances(ctx, instanceCollector{reader: r.reader(), exec: r.Exec, now: time.Now}, workload,
+		server.Name, component, haEnabled, readyReplicas, *replicas, &server.Status.Conditions, &server.Status.Instances)
+	setPhaseAndProgress(&server.Status.Conditions, &server.Status.Phase)
 
 	if err := r.Status().Update(ctx, server); err != nil {
-		return fmt.Errorf("updating status: %w", err)
+		return 0, fmt.Errorf("updating status: %w", err)
 	}
-	return nil
+	return recheck, nil
 }
 
 // renderDhcp4 renders and validates the configuration without writing it:
@@ -715,9 +726,9 @@ func (r *KeaDhcp4ServerReconciler) dhcp4WorkloadConflict(ctx context.Context, se
 
 func (r *KeaDhcp4ServerReconciler) dhcp4ModeConflict(ctx context.Context, server *keav1alpha1.KeaDhcp4Server, component string, haEnabled bool) (string, error) {
 	var other client.Object = &appsv1.StatefulSet{}
-	kind, requested := "StatefulSet", "standalone"
+	kind, requested := kindStatefulSet, "standalone"
 	if haEnabled {
-		other, kind, requested = &appsv1.Deployment{}, "Deployment", "high-availability"
+		other, kind, requested = &appsv1.Deployment{}, kindDeployment, "high-availability"
 	}
 	key := types.NamespacedName{Name: resources.DeploymentName(server.Name, component), Namespace: server.Namespace}
 	if err := r.Get(ctx, key, other); err != nil {
@@ -802,7 +813,9 @@ func nadSubnet(server *keav1alpha1.KeaDhcp4Server) string {
 // SetupWithManager sets up the controller with the Manager.
 func (r *KeaDhcp4ServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&keav1alpha1.KeaDhcp4Server{}).
+		// Not on status-only updates: the status carries the time of each
+		// collection, and every write would otherwise collect again at once.
+		For(&keav1alpha1.KeaDhcp4Server{}, builder.WithPredicates(specOrMetadataChanged())).
 		Owns(&appsv1.Deployment{}).
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&corev1.ConfigMap{}).
