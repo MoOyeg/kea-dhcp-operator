@@ -37,8 +37,8 @@ All three probes are `exec` probes running BusyBox `wget` against the probe sock
 
 Liveness checks only the Kea process. Unopened DHCP sockets and a missing HA peer never restart the container. A lost database does not either, with one limit:
 
-- **Kea stops answering while a database reconnect attempt waits.** Kea answers control commands on the thread that also reconnects to the database. While an attempt waits on a database that does not answer at all (packets dropped, or its name not resolving), Kea answers nothing, then catches up. That lasts up to `connect-timeout` (5 s by default), or about 10 s for a name that does not resolve.
-- **Liveness waits 12 s for that reason.** Keep `lease-database.connect-timeout` and `hosts-database.connect-timeout` under 10 s. With a longer one, four liveness probes in a row can fall inside blocked attempts during a long outage, and the kubelet restarts a Kea that was only waiting.
+- **Kea stops answering while a database reconnect attempt waits.** Kea answers control commands on the thread that also reconnects to the database. While an attempt waits on a database that does not answer at all, Kea answers nothing, then catches up. With all egress blocked on a test cluster, each attempt waited about 10 s on name resolution, so Kea was silent for 10 s out of every 13 s. An attempt that reaches the network but gets no answer waits up to `connect-timeout` (5 s by default).
+- **Liveness waits 12 s for that reason.** In that test (`connect-timeout` 5 s, `reconnect-wait-time` 3 s), a 190-second outage caused one liveness failure and no restart. Keep `lease-database.connect-timeout` and `hosts-database.connect-timeout` under 10 s: with a longer one, four liveness probes in a row can fall inside blocked attempts during a long outage, and the kubelet restarts a Kea that was only waiting. Longer settings were not tested.
 - **Readiness waits only 4 s.** During such an outage its reason alternates between `DatabaseUnavailable` and `KeaNotResponding`. The pod is not ready either way.
 
 Readiness does not depend on the HA peer:

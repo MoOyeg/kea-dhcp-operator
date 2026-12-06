@@ -295,27 +295,30 @@ The probes and the instance status (PR #25) were validated on cluster2 (OpenShif
 | `r3-ha` | StatefulSet, load-balancing pair, `max-response-delay` 20 s, `max-unacked-clients` 0 | memfile |
 | `r3-db` | Deployment, 1 replica | MySQL (Percona XtraDB) |
 
-Results on rc2, unless a row says rc1:
+Each scenario names the build it ran on. rc2 is the build under review; rc1 lacks the two fixes below.
 
-| Scenario | Result |
-|---|---|
-| Upgrade v0.0.39 → rc1 | `r3-db` rolled once to revision 6. `r3-std`, `r3-ha` and the long-lived `test8-kea` kept their pods and reported `RestartPending=True`; `r3-ha` reported `HADegraded=Unknown` (`RestartPending`) and no instances. Approving the restart applied the probes. |
-| Container killed (`crictl stop`, no grace period) | Same pod, restart count +1, ready again within 10 s; the client renewed its lease. |
-| Kea frozen (`SIGSTOP`) | Not ready after 30 s with `Ready=False`, reason `KeaNotResponding`. The liveness probe restarted the container 58 s after the freeze; ready again 41 s later (30 s of that is the termination grace period); the client renewed. |
-| Pod deleted (rc1) | Replacement ready within 10 s; the client renewed. |
-| Invalid configuration (a control socket on the probe port) | `Ready=False`, reason `ConfigurationInvalid`; the pod was not touched and kept renewing the client's lease. Removing the socket restored `Ready=True` with the same pod. |
-| HA peers partitioned by a NetworkPolicy (rc1) | `HADegraded` went `False` → `True` → `False`. Both instances reported `communicationInterrupted` with the age of their last peer observation (73 s and 76 s). No restart; the client renewed throughout. |
-| One HA peer frozen | `HADegraded=True` 31 s after the freeze, from the surviving server's report (`partner-down`, peer observation 48 s old). The survivor did not restart and answered all four new clients (in the rc1 run, the lost peer had served two of the same four before the freeze). The frozen peer reported `KeaNotResponding`, was restarted by its liveness probe, and the pair returned to `load-balancing` with `HADegraded=False`. |
-| Database unreachable for 190 s (egress blocked) | Not ready, `Ready=False` with `DatabaseUnavailable`; 0 restarts. Ready 10 s after the database came back; the client renewed. |
+| Scenario | Build | Result |
+|---|---|---|
+| Upgrade v0.0.39 → rc1 | rc1 | `r3-db` rolled once to revision 6. `r3-std`, `r3-ha` and the long-lived `test8-kea` kept their pods and reported `RestartPending=True`; `r3-ha` reported `HADegraded=Unknown` (`RestartPending`) and no instances. Approving the restart applied the probes. |
+| Upgrade rc1 → rc2 | rc2 | The three test servers rolled once (the probe timeouts changed within unreleased revision 6). `test8-kea` stayed held with the same pod. |
+| Pod deleted | rc1 | Replacement ready within 10 s; the client renewed. |
+| HA peers partitioned by a NetworkPolicy, both peers running | rc1 | `HADegraded` went `False` → `True` → `False`. Both instances reported `communicationInterrupted` with the age of their last peer observation (73 s and 76 s). No restart; the client renewed throughout. |
+| Container killed (`crictl stop`, no grace period) | rc2 | Same pod, restart count +1, ready again within 10 s; the client renewed its lease. |
+| Kea frozen (`SIGSTOP`) | rc2 | Not ready after 30 s, `Ready=False` with `KeaNotResponding`. The liveness probe restarted the container 58 s after the freeze; it was ready again within 41 s (30 s of that is the termination grace period); the client renewed. |
+| One HA peer frozen, then recovered | rc2 | `HADegraded=True` 31 s after the freeze, from the surviving server's report (`partner-down`, peer observation 48 s old). The survivor did not restart and answered all four new clients. The frozen peer reported `KeaNotResponding`, its liveness probe restarted it, and the pair returned to `load-balancing` with `HADegraded=False`. |
+| Invalid configuration (a control socket on the probe port) | rc2 | `Ready=False`, reason `ConfigurationInvalid`; the pod was not touched and kept renewing the client's lease. Removing the socket restored `Ready=True` with the same pod. |
+| Database unreachable for 190 s (all egress blocked) | rc2 | Not ready, `Ready=False` with `DatabaseUnavailable` (alternating with `KeaNotResponding`); 0 restarts. Ready 10 s after the database came back; the client renewed. |
+
+The database outage ran with `connect-timeout`, `read-timeout` and `write-timeout` at 5 s, `reconnect-wait-time` 3000 ms and `on-fail: stop-retry-exit`. Blocking all egress also blocked DNS, so each reconnect attempt waited about 10 s on name resolution ("Unknown server host") rather than on `connect-timeout`. The timeout guidance in `docs/health.md` rests on this run: it was not tested with a longer `connect-timeout`, nor with only the database port blocked.
 
 The run found two defects, both fixed in rc2:
 
 - **A Kea that did not answer was reported as a failed collection.** The frozen server showed `Unknown`/`StatusCollectionFailed`, and `Ready` gave the generic `DeploymentProgressing`. The operator now reports `NotReady`/`KeaNotResponding` when the command ran in the pod and Kea gave no answer.
 - **The liveness probe could restart Kea during a database outage.** Kea answers nothing while a reconnect attempt waits: 10 s out of every 13 s with the database blocked. With a 4 s wait, the liveness probe failed twice in 85 s, and four in a row restart the container. It now waits 12 s and failed once in 190 s, when the loss was first detected.
 
-One gap remains: a configuration that the operator accepts and Kea rejects (a pool outside its subnet) leaves `Ready=True` on a Deployment, because the old pod keeps serving while the new one crash-loops. `status.instances` shows the new pod as `KeaNotRunning`. This is the "old ready replicas do not satisfy a new revision" row above.
+One gap remains, left for a follow-up: a configuration that the operator accepts and Kea rejects (a pool outside its subnet) leaves `Ready=True` on a Deployment, because the old pod keeps serving while the new one crash-loops. `status.instances` shows the new pod as `KeaNotRunning`. This is the "old ready replicas do not satisfy a new revision" row above.
 
-`test8-kea` kept the same pod (UID `4781470f…`, 0 restarts) and answered a DHCP exchange at every stage, including after the restore to v0.0.35. Not covered here: DHCPv6, DHCP-DDNS, slow startup, and an OwnNamespace or SingleNamespace install (#21).
+The run preserved service on the long-lived `test8-kea`. It kept the same pod (UID `4781470f…`, 0 restarts) and completed a DHCP exchange before the run, after each of the upgrades to v0.0.39, rc1 and rc2, and after the rollback to v0.0.35. Its CR, ConfigMap and Deployment were identical before and after. Not covered here: DHCPv6, DHCP-DDNS, slow startup, and an OwnNamespace or SingleNamespace install (#21).
 
 ## Step 8 Replace smoke coverage with behavior coverage and CI
 
