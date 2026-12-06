@@ -285,6 +285,38 @@ The main Kea containers in the Deployment and StatefulSet builders have no start
 
 Use bounded polling rather than fixed sleeps. Success means normal startup converges, failures are reflected in status, and probes do not cause a bootstrap deadlock or a restart storm.
 
+### Cluster validation of the probes and status (December 6, 2026)
+
+The probes and the instance status (PR #25) were validated on cluster2 (OpenShift 4.22.22) with `v0.0.40-rc1` (`sha256:5344d827…`) and then `v0.0.40-rc2` (`sha256:1be71aad…`), which adds the two fixes below. Kea ran `kea-dhcp4@sha256:384c936f…`. The operator was upgraded in place v0.0.35 → v0.0.39 → rc1 → rc2, AllNamespaces install. Three dedicated DHCPv4 servers each served a client pod over its own OVN-Kubernetes layer 2 NAD:
+
+| Server | Layout | Leases |
+|---|---|---|
+| `r3-std` | Deployment, 1 replica | memfile |
+| `r3-ha` | StatefulSet, load-balancing pair, `max-response-delay` 20 s, `max-unacked-clients` 0 | memfile |
+| `r3-db` | Deployment, 1 replica | MySQL (Percona XtraDB) |
+
+Results on rc2, unless a row says rc1:
+
+| Scenario | Result |
+|---|---|
+| Upgrade v0.0.39 → rc1 | `r3-db` rolled once to revision 6. `r3-std`, `r3-ha` and the long-lived `test8-kea` kept their pods and reported `RestartPending=True`; `r3-ha` reported `HADegraded=Unknown` (`RestartPending`) and no instances. Approving the restart applied the probes. |
+| Container killed (`crictl stop`, no grace period) | Same pod, restart count +1, ready again within 10 s; the client renewed its lease. |
+| Kea frozen (`SIGSTOP`) | Not ready after 30 s with `Ready=False`, reason `KeaNotResponding`. The liveness probe restarted the container 58 s after the freeze; ready again 41 s later (30 s of that is the termination grace period); the client renewed. |
+| Pod deleted (rc1) | Replacement ready within 10 s; the client renewed. |
+| Invalid configuration (a control socket on the probe port) | `Ready=False`, reason `ConfigurationInvalid`; the pod was not touched and kept renewing the client's lease. Removing the socket restored `Ready=True` with the same pod. |
+| HA peers partitioned by a NetworkPolicy (rc1) | `HADegraded` went `False` → `True` → `False`. Both instances reported `communicationInterrupted` with the age of their last peer observation (73 s and 76 s). No restart; the client renewed throughout. |
+| One HA peer frozen | `HADegraded=True` 31 s after the freeze, from the surviving server's report (`partner-down`, peer observation 48 s old). The survivor did not restart and answered all four new clients (in the rc1 run, the lost peer had served two of the same four before the freeze). The frozen peer reported `KeaNotResponding`, was restarted by its liveness probe, and the pair returned to `load-balancing` with `HADegraded=False`. |
+| Database unreachable for 190 s (egress blocked) | Not ready, `Ready=False` with `DatabaseUnavailable`; 0 restarts. Ready 10 s after the database came back; the client renewed. |
+
+The run found two defects, both fixed in rc2:
+
+- **A Kea that did not answer was reported as a failed collection.** The frozen server showed `Unknown`/`StatusCollectionFailed`, and `Ready` gave the generic `DeploymentProgressing`. The operator now reports `NotReady`/`KeaNotResponding` when the command ran in the pod and Kea gave no answer.
+- **The liveness probe could restart Kea during a database outage.** Kea answers nothing while a reconnect attempt waits: 10 s out of every 13 s with the database blocked. With a 4 s wait, the liveness probe failed twice in 85 s, and four in a row restart the container. It now waits 12 s and failed once in 190 s, when the loss was first detected.
+
+One gap remains: a configuration that the operator accepts and Kea rejects (a pool outside its subnet) leaves `Ready=True` on a Deployment, because the old pod keeps serving while the new one crash-loops. `status.instances` shows the new pod as `KeaNotRunning`. This is the "old ready replicas do not satisfy a new revision" row above.
+
+`test8-kea` kept the same pod (UID `4781470f…`, 0 restarts) and answered a DHCP exchange at every stage, including after the restore to v0.0.35. Not covered here: DHCPv6, DHCP-DDNS, slow startup, and an OwnNamespace or SingleNamespace install (#21).
+
 ## Step 8 Replace smoke coverage with behavior coverage and CI
 
 ### Controller test structure

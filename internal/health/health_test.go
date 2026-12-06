@@ -17,6 +17,8 @@ limitations under the License.
 package health
 
 import (
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -88,8 +90,14 @@ func TestCommandsAreFixed(t *testing.T) {
 		if cmd[0] != wget || !strings.HasPrefix(cmd[len(cmd)-1], "http://127.0.0.1:") {
 			t.Errorf("%s: status command %q", c, cmd)
 		}
-		if live := LivenessCommand(port); live[0] != wget {
+		live := LivenessCommand(port)
+		if live[0] != wget {
 			t.Errorf("%s: liveness command %q", c, live)
+		}
+		// Liveness waits longer than readiness for an answer: Kea is deaf
+		// while a database reconnect attempt blocks its main thread.
+		if !reflect.DeepEqual(arg(live, "-T"), fmt.Sprint(LivenessTimeoutSeconds)) || arg(cmd, "-T") != fmt.Sprint(RequestTimeoutSeconds) {
+			t.Errorf("%s: timeouts: liveness %q, status %q", c, live, cmd)
 		}
 	}
 	if Port("ctrl-agent") != 0 {
@@ -97,5 +105,22 @@ func TestCommandsAreFixed(t *testing.T) {
 	}
 	if PortDhcp4 == PortDhcp6 || PortDhcp4 == PortDdns || PortDhcp6 == PortDdns {
 		t.Error("probe ports must differ so daemons on the host network can share a node")
+	}
+}
+
+func arg(cmd []string, flag string) string {
+	for i, a := range cmd {
+		if a == flag && i+1 < len(cmd) {
+			return cmd[i+1]
+		}
+	}
+	return ""
+}
+
+// Liveness must tolerate a Kea that is deaf for one blocked database
+// reconnect attempt (10 s seen on cluster2), and still fit in its period.
+func TestLivenessTimeoutCoversABlockedReconnect(t *testing.T) {
+	if LivenessTimeoutSeconds <= 10 || LivenessTimeoutSeconds <= RequestTimeoutSeconds {
+		t.Errorf("LivenessTimeoutSeconds = %d", LivenessTimeoutSeconds)
 	}
 }

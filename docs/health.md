@@ -31,11 +31,15 @@ All three probes are `exec` probes running BusyBox `wget` against the probe sock
 
 | Probe | Passes when | Timing |
 |---|---|---|
-| Startup | Kea answers `status-get` | every 5 s, up to 5 minutes |
-| Liveness | Kea answers `status-get` | every 15 s; restarts the container after about 1 minute without an answer |
-| Readiness | DHCPv4/DHCPv6: Kea answers, its DHCP sockets are open, and its service is not disabled by a lost database connection or a `dhcp-disable` command. DHCP-DDNS: Kea answers. | every 10 s; not ready after 3 failures |
+| Startup | Kea answers `status-get` within 12 s | every 5 s, up to 5 minutes |
+| Liveness | Kea answers `status-get` within 12 s | every 15 s; restarts the container after about 1 minute without an answer |
+| Readiness | DHCPv4/DHCPv6: Kea answers, its DHCP sockets are open, and its service is not disabled by a lost database connection or a `dhcp-disable` command. DHCP-DDNS: Kea answers. | every 10 s, waiting 4 s for the answer; not ready after 3 failures |
 
-Liveness checks only the Kea process. A lost database, unopened DHCP sockets and a missing HA peer never restart the container.
+Liveness checks only the Kea process. Unopened DHCP sockets and a missing HA peer never restart the container. A lost database does not either, with one limit:
+
+- **Kea stops answering while a database reconnect attempt waits.** Kea answers control commands on the thread that also reconnects to the database. While an attempt waits on a database that does not answer at all (packets dropped, or its name not resolving), Kea answers nothing, then catches up. That lasts up to `connect-timeout` (5 s by default), or about 10 s for a name that does not resolve.
+- **Liveness waits 12 s for that reason.** Keep `lease-database.connect-timeout` and `hosts-database.connect-timeout` under 10 s. With a longer one, four liveness probes in a row can fall inside blocked attempts during a long outage, and the kubelet restarts a Kea that was only waiting.
+- **Readiness waits only 4 s.** During such an outage its reason alternates between `DatabaseUnavailable` and `KeaNotResponding`. The pod is not ready either way.
 
 Readiness does not depend on the HA peer:
 
@@ -74,12 +78,13 @@ status:
 | Reason | Meaning |
 |---|---|
 | `KeaNotRunning` | The Kea container is not running (the message names, for example, `CrashLoopBackOff` and the restart count). The operator does not exec. |
-| `KeaNotResponding`, `StatusGetFailed` | Kea did not answer `status-get`, or answered with an error. |
+| `KeaNotResponding` | The container is running, the operator ran the command in it, and Kea did not answer within 4 s (the message carries `wget`'s error, such as `download timed out` or `Connection refused`). A hung Kea shows this until the liveness probe restarts it. |
+| `StatusGetFailed` | Kea answered `status-get` with an error. |
 | `DatabaseUnavailable` | Kea disabled its service after losing a database connection. |
 | `DHCPSocketsNotReady` | Kea has not opened its DHCP sockets (the message includes Kea's errors). |
 | `ServiceDisabled` | The service was disabled with `dhcp-disable`. |
 | `StatusCollectionDenied` | The operator may not exec into the pod. The health is `Unknown`. See [RBAC](#rbac). |
-| `StatusCollectionFailed` | The exec or the response failed in another way. The health is `Unknown`. |
+| `StatusCollectionFailed` | The operator could not run the command in the pod, or could not read the response. The health is `Unknown`. |
 
 **Polling.** HA servers are collected again every 30 seconds, because nothing else tells the operator that HA state changed. Servers that are not ready are also collected every 30 seconds. A ready standalone server is collected only when something changes.
 

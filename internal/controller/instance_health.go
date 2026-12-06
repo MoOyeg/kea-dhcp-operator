@@ -19,6 +19,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -35,6 +36,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+	utilexec "k8s.io/client-go/util/exec"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -246,6 +248,14 @@ func (c instanceCollector) instance(ctx context.Context, pod *corev1.Pod, compon
 		if isForbidden(err) {
 			return unknown(reasonStatusCollectionDenied,
 				"the operator is not allowed to exec into this pod to run status-get: "+err.Error())
+		}
+		// The command ran and failed: the operator did reach the pod, and
+		// it is Kea that gave no answer. That is an observation of the
+		// instance, not a failed collection.
+		var exit utilexec.ExitError
+		if errors.As(err, &exit) && exit.Exited() {
+			return notReady(health.ReasonNotResponding,
+				truncate(fmt.Sprintf("no answer to status-get on the probe control socket: %v", err)))
 		}
 		return unknown(reasonStatusCollectionFailed, "running status-get in the pod: "+err.Error())
 	}

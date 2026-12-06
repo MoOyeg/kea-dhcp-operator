@@ -22,10 +22,13 @@ import (
 	"github.com/openshift/ocp-kea-dhcp/internal/health"
 )
 
-// Probe timing. Every probe runs one status-get bounded by
-// health.RequestTimeoutSeconds, inside TimeoutSeconds.
+// Probe timing. Every probe runs one status-get, bounded by wget -T, inside
+// TimeoutSeconds.
 const (
-	probeTimeoutSeconds = health.RequestTimeoutSeconds + 1
+	readinessTimeoutSeconds = health.RequestTimeoutSeconds + 1
+	// Startup and liveness wait longer for an answer; see
+	// health.LivenessTimeoutSeconds. It stays under the liveness period.
+	livenessTimeoutSeconds = health.LivenessTimeoutSeconds + 1
 
 	// Startup: up to 5 minutes for Kea to load its configuration and open
 	// its control socket (it connects to a lease database first).
@@ -34,7 +37,8 @@ const (
 
 	// Liveness: Kea has not answered status-get for about a minute. Nothing
 	// outside the process (database, DHCP sockets, HA peer) is checked, so
-	// an outage elsewhere never restarts the container.
+	// an outage elsewhere does not restart the container as long as Kea
+	// still answers within the probe timeout.
 	livenessPeriodSeconds    = 15
 	livenessFailureThreshold = 4
 
@@ -51,16 +55,16 @@ func withKeaProbes(c *corev1.Container, component string) {
 	if port == 0 {
 		return
 	}
-	exec := func(cmd []string, period, failures int32) *corev1.Probe {
+	exec := func(cmd []string, timeout, period, failures int32) *corev1.Probe {
 		return &corev1.Probe{
 			ProbeHandler:     corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: cmd}},
-			TimeoutSeconds:   probeTimeoutSeconds,
+			TimeoutSeconds:   timeout,
 			PeriodSeconds:    period,
 			SuccessThreshold: 1,
 			FailureThreshold: failures,
 		}
 	}
-	c.StartupProbe = exec(health.LivenessCommand(port), startupPeriodSeconds, startupFailureThreshold)
-	c.LivenessProbe = exec(health.LivenessCommand(port), livenessPeriodSeconds, livenessFailureThreshold)
-	c.ReadinessProbe = exec(health.ReadinessCommand(component), readinessPeriodSeconds, readinessFailureThreshold)
+	c.StartupProbe = exec(health.LivenessCommand(port), livenessTimeoutSeconds, startupPeriodSeconds, startupFailureThreshold)
+	c.LivenessProbe = exec(health.LivenessCommand(port), livenessTimeoutSeconds, livenessPeriodSeconds, livenessFailureThreshold)
+	c.ReadinessProbe = exec(health.ReadinessCommand(component), readinessTimeoutSeconds, readinessPeriodSeconds, readinessFailureThreshold)
 }

@@ -77,16 +77,27 @@ const wget = "wget"
 // from a CR.
 const statusGet = `{"command":"status-get"}`
 
-// RequestTimeoutSeconds bounds one status-get (wget -T).
+// RequestTimeoutSeconds bounds one status-get (wget -T) of the readiness
+// probe and of the operator.
 const RequestTimeoutSeconds = 4
+
+// LivenessTimeoutSeconds bounds one status-get of the startup and liveness
+// probes. It is longer because Kea answers control commands on its main
+// thread, and that thread also runs the database reconnect attempts: while
+// one waits on an unreachable database (connect-timeout, 5 s by default, or
+// a DNS lookup of about 10 s) Kea answers nothing, then catches up. On
+// cluster2, a blocked database made Kea deaf for 10 s out of every 13 s; a
+// 4 s liveness probe failed there, and four in a row would have restarted a
+// healthy process.
+const LivenessTimeoutSeconds = 12
 
 func url(port int32) string {
 	return fmt.Sprintf("http://%s:%d/", Address, port)
 }
 
 // wgetArgs is the wget invocation shared by the probes and the operator.
-func wgetArgs(port int32, output string) []string {
-	return []string{wget, "-q", "-O", output, "-T", fmt.Sprint(RequestTimeoutSeconds),
+func wgetArgs(port int32, output string, timeoutSeconds int) []string {
+	return []string{wget, "-q", "-O", output, "-T", fmt.Sprint(timeoutSeconds),
 		"--header", "Content-Type: application/json", "--post-data", statusGet, url(port)}
 }
 
@@ -94,14 +105,15 @@ func wgetArgs(port int32, output string) []string {
 // through the Kubernetes exec API: no shell, and nothing taken from a CR or
 // a pod. It prints the status-get response.
 func StatusCommand(port int32) []string {
-	return wgetArgs(port, "-")
+	return wgetArgs(port, "-", RequestTimeoutSeconds)
 }
 
 // LivenessCommand is the startup and liveness probe: Kea answers status-get
-// on its control socket. It says nothing about the lease database, the DHCP
-// sockets or the HA peer, so none of those restarts the container.
+// on its control socket within LivenessTimeoutSeconds. It says nothing about
+// the lease database, the DHCP sockets or the HA peer, so none of those
+// restarts the container.
 func LivenessCommand(port int32) []string {
-	return wgetArgs(port, "/dev/null")
+	return wgetArgs(port, "/dev/null", LivenessTimeoutSeconds)
 }
 
 // Readiness failure reasons, shared by the readiness probe's output and the
@@ -132,7 +144,7 @@ func ReadinessCommand(component string) []string {
 	}
 	q := func(s string) string { return "'" + s + "'" }
 	script := strings.Join([]string{
-		"s=$(" + strings.Join(quoteAll(wgetArgs(port, "-")), " ") + " 2>&1) || " +
+		"s=$(" + strings.Join(quoteAll(wgetArgs(port, "-", RequestTimeoutSeconds)), " ") + " 2>&1) || " +
 			"{ echo " + q(ReasonNotResponding+": no answer to status-get on "+url(port)+": ") + `"$s"; exit 1; }`,
 		`case "$s" in *` + q(`"result": 0`) + `*) ;; *) echo ` + q(ReasonStatusGetFailed+": ") + `"$s"; exit 1;; esac`,
 		`case "$s" in *` + q(`"status": "ready"`) + `*) ;; *) echo ` + q(ReasonSocketsNotReady+": the DHCP sockets are not open") + `; exit 1;; esac`,

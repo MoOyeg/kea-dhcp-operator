@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	utilexec "k8s.io/client-go/util/exec"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -239,6 +240,51 @@ func TestInstanceStatusFromPodState(t *testing.T) {
 	ex = &fakeExec{results: map[string]execResult{running.Name: {out: statusGetJSON("", "")}}}
 	if r := report(collector(t, ex, sts, running), sts, false, 1, 1); r.recheck != 0 || r.cond(t, keav1alpha1.ConditionTypeReady).Status != condTrue {
 		t.Errorf("ready standalone server: recheck %v, conditions %+v", r.recheck, r.conds)
+	}
+}
+
+// A Kea that runs but does not answer is an observation of that instance
+// (NotReady, KeaNotResponding), not a failed collection: the command ran in
+// the pod and it was Kea that gave no answer. Seen on cluster2 with a frozen
+// Kea process, which the operator used to report as Unknown.
+func TestUnansweredStatusGetIsNotResponding(t *testing.T) {
+	sts := testStatefulSet()
+	p0 := keaPod("hs-dhcp4-0", sts, kindStatefulSet, true)
+	p1 := keaPod("hs-dhcp4-1", sts, kindStatefulSet, true)
+	timedOut := fmt.Errorf("%w: wget: download timed out",
+		utilexec.CodeExitError{Err: errors.New("command terminated with exit code 1"), Code: 1})
+	ex := &fakeExec{results: map[string]execResult{
+		p0.Name: {err: timedOut},
+		p1.Name: {out: statusGetJSON("", haJSON("server2", "partner-down", "server1", "unavailable", true, 64))},
+	}}
+	r := report(collector(t, ex, sts, p0, p1), sts, true, 1, 2)
+	in := r.instances[0]
+	if in.Health != keav1alpha1.InstanceHealthNotReady || in.Reason != health.ReasonNotResponding ||
+		!strings.Contains(in.Message, "download timed out") {
+		t.Errorf("instance 0 = %+v, want NotReady/%s with wget's error", in, health.ReasonNotResponding)
+	}
+	if ready := r.cond(t, keav1alpha1.ConditionTypeReady); ready.Status != condFalse || ready.Reason != health.ReasonNotResponding {
+		t.Errorf("Ready = %+v, want False/%s", ready, health.ReasonNotResponding)
+	}
+	// The peer that still answers reports the loss.
+	if ha := r.cond(t, keav1alpha1.ConditionTypeHADegraded); ha.Status != condTrue || ha.Reason != reasonPeerCommunicationLost {
+		t.Errorf("HADegraded = %+v, want True/%s", ha, reasonPeerCommunicationLost)
+	}
+
+	// When no server answers, nothing is known about the pair: Unknown, not
+	// "in touch".
+	ex = &fakeExec{results: map[string]execResult{p0.Name: {err: timedOut}, p1.Name: {err: timedOut}}}
+	r = report(collector(t, ex, sts, p0, p1), sts, true, 0, 2)
+	if ha := r.cond(t, keav1alpha1.ConditionTypeHADegraded); ha.Status != condUnknown {
+		t.Errorf("HADegraded with no answering server = %+v, want Unknown", ha)
+	}
+
+	// An exec that did not run the command stays a failed collection.
+	ex = &fakeExec{results: map[string]execResult{p0.Name: {err: errors.New("dial tcp: connection refused")},
+		p1.Name: {out: statusGetJSON("", haJSON("server2", "hot-standby", "server1", "hot-standby", false, 1))}}}
+	r = report(collector(t, ex, sts, p0, p1), sts, true, 2, 2)
+	if in := r.instances[0]; in.Health != keav1alpha1.InstanceHealthUnknown || in.Reason != reasonStatusCollectionFailed {
+		t.Errorf("instance 0 = %+v, want Unknown/%s", in, reasonStatusCollectionFailed)
 	}
 }
 

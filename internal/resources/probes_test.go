@@ -61,6 +61,13 @@ func TestKeaContainersHaveProbes(t *testing.T) {
 				!reflect.DeepEqual(c.StartupProbe.Exec.Command, health.LivenessCommand(port)) {
 				t.Errorf("startup/liveness must only check that Kea answers: %q", c.LivenessProbe.Exec.Command)
 			}
+			// The kubelet's timeout leaves wget time to report its own, and
+			// the liveness probe finishes within its period.
+			if c.LivenessProbe.TimeoutSeconds <= health.LivenessTimeoutSeconds || c.StartupProbe.TimeoutSeconds != c.LivenessProbe.TimeoutSeconds ||
+				c.LivenessProbe.TimeoutSeconds >= c.LivenessProbe.PeriodSeconds || c.ReadinessProbe.TimeoutSeconds <= health.RequestTimeoutSeconds {
+				t.Errorf("probe timeouts: startup %d, liveness %d (period %d), readiness %d", c.StartupProbe.TimeoutSeconds,
+					c.LivenessProbe.TimeoutSeconds, c.LivenessProbe.PeriodSeconds, c.ReadinessProbe.TimeoutSeconds)
+			}
 			if !reflect.DeepEqual(c.ReadinessProbe.Exec.Command, health.ReadinessCommand(c.Name)) {
 				t.Errorf("readiness command %q", c.ReadinessProbe.Exec.Command)
 			}

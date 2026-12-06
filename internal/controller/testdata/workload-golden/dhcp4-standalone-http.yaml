@@ -55,7 +55,7 @@ spec:
             - -O
             - /dev/null
             - -T
-            - "4"
+            - "12"
             - --header
             - 'Content-Type: application/json'
             - --post-data
@@ -64,7 +64,7 @@ spec:
           failureThreshold: 4
           periodSeconds: 15
           successThreshold: 1
-          timeoutSeconds: 5
+          timeoutSeconds: 13
         name: dhcp4
         readinessProbe:
           exec:
@@ -97,7 +97,7 @@ spec:
             - -O
             - /dev/null
             - -T
-            - "4"
+            - "12"
             - --header
             - 'Content-Type: application/json'
             - --post-data
@@ -106,7 +106,7 @@ spec:
           failureThreshold: 60
           periodSeconds: 5
           successThreshold: 1
-          timeoutSeconds: 5
+          timeoutSeconds: 13
         volumeMounts:
         - mountPath: /etc/kea
           name: kea-config
