@@ -109,6 +109,8 @@ status:
 | `False` | `RevisionFailed` | A pod of the latest revision failed to start. The message carries Kea's error, for example `DHCP4_INIT_FAIL failed to initialize Kea server: configuration error ... does not match the prefix of a subnet`. It also says which pods of an earlier revision still serve. A Deployment that exceeds its `progressDeadlineSeconds` reports this too. |
 | `True` | `RevisionApplied` | Every replica runs the latest revision and is ready. |
 | `False` | `ConfigurationInvalid`, `CredentialsUnavailable`, `ConfigApplyError`, `ModeChangeRequiresMigration`, `StorageChangeRequiresMigration` | The operator stopped before rolling the generation out. The `ConfigurationValid`, `Ready` or `Degraded` condition says why. |
+| `False` | `CredentialsRolloutPending` | A referenced credential Secret was rotated, and the restart that applies it is held back to keep memfile leases. The pods keep serving with the previous credential. |
+| `Unknown` | `AppliedGenerationUnknown` | The pods keep a pod template from a release before v0.0.36, and the operator cannot tell whether that template includes the latest spec change. |
 | `Unknown` | `StatusCollectionFailed` | The operator could not list the pods. |
 
 **Which generation it describes.** The condition's `observedGeneration` is the generation of the resource it was computed for.
@@ -143,12 +145,13 @@ conditions:
 
 Fix the spec, and the next revision replaces the failed one: `RevisionProgressing` while its pods start, then `RevisionApplied`.
 
-**Held restarts.** The condition describes the pod template the operator wrote. To keep memfile leases, the operator can hold back a restart and keep the existing template:
+**Held restarts.** To keep memfile leases, the operator can hold back a restart and keep the existing pod template. The workload then has no newer revision to roll out, so the condition also looks at what is held. `Ready` is not affected: the pods keep serving.
 
-- **`RestartPending=True`.** The held change is the new release's pod template. Kea's configuration is unchanged.
-- **`CredentialsRolloutPending=True`.** The held change is a rotated credential. The pods use the new credential once they restart.
-
-`ConfigurationApplied` can be `True` during either hold.
+- **`RestartPending=True`: the new release's pod template is held.** Kea's configuration is unchanged, so `ConfigurationApplied` stays `True`.
+- **`CredentialsRolloutPending=True`: a rotated credential is held.** The pods still use the previous credential, so `ConfigurationApplied` is `False` with the reason `CredentialsRolloutPending`. It returns to `True` once the replacement pods are ready. That happens after the next configuration change, or after you approve the restart with the annotation the message names. In between, it reports `RevisionProgressing` like any rollout.
+- **`RestartPending=True` on a workload from v0.0.35 or earlier, with a spec change the old release never reconciled.** Those releases did not record which generation they rendered into the pod template. The operator compares the resource's generation with `status.observedGeneration` as the old release left it:
+  - **They match.** The old release rendered this generation, only the operator's template is held, and `ConfigurationApplied` is `True`.
+  - **They differ.** The spec changed while no operator reconciled it, for example during the upgrade. A change to the Kea configuration is still detected and rolled out. A change to the pod only (image, resources, placement) cannot be told apart from the operator's own template changes. The operator keeps the hold instead of restarting on a guess, and reports `ConfigurationApplied=Unknown` with the reason `AppliedGenerationUnknown`. The next spec change, or approving the restart, applies the current template and ends this state.
 
 **Polling.** While the condition is not `True`, the operator looks again every 30 seconds, whatever `Ready` says.
 

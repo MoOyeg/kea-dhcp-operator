@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
+	"github.com/openshift/ocp-kea-dhcp/internal/resources"
 )
 
 // ConfigurationApplied tells whether the pods run the latest revision of the
@@ -45,6 +46,12 @@ const (
 	reasonRevisionProgressing = "RevisionProgressing"
 	reasonRevisionFailed      = "RevisionFailed"
 	reasonRevisionApplied     = "RevisionApplied"
+	// reasonCredentialsRolloutPending: the pods run the latest revision,
+	// which still carries the credentials from before a rotation.
+	reasonCredentialsRolloutPending = "CredentialsRolloutPending"
+	// reasonGenerationUnverified: the pods keep a template from a release
+	// that did not record which generation it rendered.
+	reasonGenerationUnverified = "AppliedGenerationUnknown"
 )
 
 const (
@@ -271,17 +278,57 @@ func truncateTo(s string, max int) string {
 	return s
 }
 
-// setGenerationCondition sets a condition that describes one generation of
-// the resource.
-func setGenerationCondition(conditions *[]keav1alpha1.ConditionStatus, condType string, generation int64, status, reason, message string) {
-	setCondition(conditions, condType, status, reason, message)
-	findCondition(*conditions, condType).ObservedGeneration = generation
+// setConfigApplied sets ConfigurationApplied for the generation of the
+// resource it describes.
+func setConfigApplied(conditions *[]keav1alpha1.ConditionStatus, generation int64, status, reason, message string) {
+	setCondition(conditions, keav1alpha1.ConditionTypeConfigApplied, status, reason, message)
+	findCondition(*conditions, keav1alpha1.ConditionTypeConfigApplied).ObservedGeneration = generation
 }
 
 // markNotApplied records that generation was not rolled out because the
 // reconcile stopped before the workload: its configuration is invalid, its
 // credentials are missing, or it could not be written.
 func markNotApplied(conditions *[]keav1alpha1.ConditionStatus, generation int64, reason, message string) {
-	setGenerationCondition(conditions, keav1alpha1.ConditionTypeConfigApplied, generation, condFalse, reason,
+	setConfigApplied(conditions, generation, condFalse, reason,
 		message+". Pods of an earlier revision may still be serving.")
+}
+
+// heldChanges are changes a reconcile kept away from the pods on purpose, to
+// preserve memfile leases. The workload then has no newer revision, so its
+// rollout state alone would call the configuration applied.
+type heldChanges struct {
+	// credentials is the rotated credentials revision the pods do not use
+	// yet; "" when none (see decideCredentialRollout).
+	credentials string
+	// unverified reports a held template that cannot be confirmed to carry
+	// the current generation (see decideTemplateHold).
+	unverified bool
+}
+
+// reportHeldChanges corrects a ConfigurationApplied=True that the workload's
+// rollout state produced while a change is held back. A rotated credential
+// the pods do not use is not applied. A template the operator cannot match
+// to the current generation is unknown. A rollout that is progressing or
+// failed keeps its own, more specific, report. Ready is not touched: the
+// pods keep serving with what they have.
+func reportHeldChanges(conditions *[]keav1alpha1.ConditionStatus, generation int64, h heldChanges) {
+	c := findCondition(*conditions, keav1alpha1.ConditionTypeConfigApplied)
+	if c == nil || c.Status != condTrue {
+		return
+	}
+	switch {
+	case h.credentials != "":
+		setConfigApplied(conditions, generation, condFalse, reasonCredentialsRolloutPending,
+			fmt.Sprintf("A referenced credential Secret changed, and the pods still run with the previous credentials: restarting them would "+
+				"discard their memfile leases. The pods keep serving. The new credentials are applied with the next configuration change, "+
+				"or now by setting the annotation %s=%s on this resource (see the CredentialsRolloutPending condition).",
+				resources.ApproveCredentialRolloutAnnotation, h.credentials))
+	case h.unverified:
+		setConfigApplied(conditions, generation, condUnknown, reasonGenerationUnverified,
+			fmt.Sprintf("The pods keep the pod template of an earlier operator release (see the RestartPending condition), and that release "+
+				"did not record reconciling generation %d. The operator cannot tell whether the template includes the latest spec change, "+
+				"and does not restart the pods to find out, because that would discard their memfile leases. The next spec change, or the "+
+				"annotation %s=%s on this resource, applies the current template.",
+				generation, resources.ApproveRestartAnnotation, resources.TemplateRevision))
+	}
 }

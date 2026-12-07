@@ -448,7 +448,7 @@ func reportInstances(ctx context.Context, c instanceCollector, workload client.O
 	if podsErr != nil {
 		applied, reason, msg = condUnknown, reasonStatusCollectionFailed, truncate(podsErr.Error())
 	}
-	setGenerationCondition(conditions, keav1alpha1.ConditionTypeConfigApplied, generation, applied, reason, msg)
+	setConfigApplied(conditions, generation, applied, reason, msg)
 
 	recheck := reportHealth(ctx, c, workload, pods, podsErr, component, ha, readyReplicas, desired, conditions, instances)
 	// Nothing tells the operator that a pod of the latest revision became
