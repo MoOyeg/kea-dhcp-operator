@@ -270,6 +270,15 @@ func TestInvalidSpecClearsReadyAndRecovers(t *testing.T) {
 			if cv := findCondition(tc.conds(), keav1alpha1.ConditionTypeConfigValid); cv == nil || cv.Status != condFalse || cv.Reason != tc.reason {
 				t.Fatalf("invalid spec: ConfigurationValid = %+v, want False/%s", cv, tc.reason)
 			}
+			// The DHCP servers also say the generation was not applied.
+			if strings.HasPrefix(tc.name, "KeaDhcp") {
+				a := findCondition(tc.conds(), keav1alpha1.ConditionTypeConfigApplied)
+				if a == nil || a.Status != condFalse || a.Reason != reasonConfigurationInvalid || a.ObservedGeneration != tc.obj.GetGeneration() {
+					t.Fatalf("invalid spec: ConfigurationApplied = %+v, want False/%s for generation %d", a, reasonConfigurationInvalid, tc.obj.GetGeneration())
+				}
+			} else if findCondition(tc.conds(), keav1alpha1.ConditionTypeConfigApplied) != nil {
+				t.Fatal("ConfigurationApplied on a resource that does not report it")
+			}
 
 			tc.fixIt()
 			if err := c.Update(ctx, tc.obj); err != nil {

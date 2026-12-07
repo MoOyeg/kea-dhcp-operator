@@ -63,6 +63,11 @@ const (
 	// AppliedGenerationAnnotation sits on the Deployment or StatefulSet object
 	// and records the CR generation its pod template was last rendered from.
 	AppliedGenerationAnnotation = "kea.openshift.io/applied-generation"
+	// UnverifiedGenerationAnnotation sits on a Deployment or StatefulSet
+	// whose pod template is held back from a release that did not record
+	// AppliedGenerationAnnotation. It names the CR generation the operator
+	// cannot confirm that template was rendered from. Empty means none.
+	UnverifiedGenerationAnnotation = "kea.openshift.io/unverified-generation"
 	// ApproveRestartAnnotation goes on a KeaDhcp4Server or KeaDhcp6Server.
 	// Setting it to the revision a RestartPending condition names restarts
 	// pods that keep memfile leases in pod-local storage with the current

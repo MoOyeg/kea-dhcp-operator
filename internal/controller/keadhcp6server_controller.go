@@ -106,6 +106,8 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	configJSON, storage, err := renderDhcp6(renderer, server)
 	if err != nil {
 		changed := markConfigInvalid(&server.Status.Conditions, "RenderError", err.Error())
+		markNotApplied(&server.Status.Conditions, server.Generation, reasonConfigurationInvalid,
+			"The operator rejected the configuration; see the ConfigurationValid condition")
 		server.Status.Phase = keav1alpha1.PhaseError
 		if statusErr := r.Status().Update(ctx, server); statusErr != nil {
 			logger.Error(statusErr, "failed to update status after config render error")
@@ -173,7 +175,7 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	rollout := decideCredentialRollout(existing, credRevision, hashes, durable,
 		server.Annotations[resources.ApproveCredentialRolloutAnnotation])
-	hold := decideTemplateHold(existing, server, durable, hashes, rollout.stamp)
+	hold := decideTemplateHold(existing, server, server.Status.ObservedGeneration, durable, hashes, rollout.stamp)
 	reportRestartPending(&server.Status.Conditions, hold)
 	reportCredentialRollout(&server.Status.Conditions, rollout)
 	pp.podAnnotations = withCredentialsRevision(pp.podAnnotations, rollout.stamp)
@@ -226,7 +228,8 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 9. Update status.
-	recheck, err := r.updateDhcp6Status(ctx, server, component, configHash, replicas)
+	recheck, err := r.updateDhcp6Status(ctx, server, component, configHash, replicas,
+		heldChanges{credentials: rollout.pending, unverified: hold.unverified != ""})
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -365,7 +368,8 @@ func (r *KeaDhcp6ServerReconciler) reconcileDhcp6StorkMonitoring(ctx context.Con
 
 // updateDhcp6Status updates the CR status (replicas, hash, conditions, phase,
 // instances) and returns how soon to collect the instances' status again.
-func (r *KeaDhcp6ServerReconciler) updateDhcp6Status(ctx context.Context, server *keav1alpha1.KeaDhcp6Server, component, configHash string, replicas *int32) (time.Duration, error) {
+func (r *KeaDhcp6ServerReconciler) updateDhcp6Status(ctx context.Context, server *keav1alpha1.KeaDhcp6Server, component, configHash string, replicas *int32,
+	held heldChanges) (time.Duration, error) {
 	currentDeploy := &appsv1.Deployment{}
 	var readyReplicas int32
 	deployKey := types.NamespacedName{
@@ -391,8 +395,9 @@ func (r *KeaDhcp6ServerReconciler) updateDhcp6Status(ctx context.Context, server
 		reader = r.Client
 	}
 	recheck := reportInstances(ctx, instanceCollector{reader: reader, exec: r.Exec, now: time.Now}, workload,
-		server.Name, component, server.Spec.HighAvailability != nil, readyReplicas, *replicas,
+		server.Name, component, server.Spec.HighAvailability != nil, server.Generation, readyReplicas, *replicas,
 		&server.Status.Conditions, &server.Status.Instances)
+	reportHeldChanges(&server.Status.Conditions, server.Generation, held)
 	setPhaseAndProgress(&server.Status.Conditions, &server.Status.Phase)
 
 	if err := r.Status().Update(ctx, server); err != nil {

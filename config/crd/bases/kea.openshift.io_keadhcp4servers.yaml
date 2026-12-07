@@ -3356,6 +3356,12 @@ spec:
                     message:
                       description: Human-readable message.
                       type: string
+                    observedGeneration:
+                      description: |-
+                        The generation of the resource the condition describes. Only set on
+                        conditions that describe one generation, such as ConfigurationApplied.
+                      format: int64
+                      type: integer
                     reason:
                       description: Machine-readable reason for the condition.
                       type: string

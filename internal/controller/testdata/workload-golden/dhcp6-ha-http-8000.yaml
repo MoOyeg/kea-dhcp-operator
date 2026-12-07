@@ -107,6 +107,7 @@ spec:
           periodSeconds: 5
           successThreshold: 1
           timeoutSeconds: 13
+        terminationMessagePolicy: FallbackToLogsOnError
         volumeMounts:
         - mountPath: /etc/kea
           name: kea-config
