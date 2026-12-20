@@ -28,7 +28,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
 	"github.com/openshift/ocp-kea-dhcp/internal/resources"
 )
 
@@ -77,7 +76,7 @@ func (r *KeaDhcp4ServerReconciler) reader() client.Reader {
 // without the cache, which only holds Stork agent pods). Only objects this CR
 // controls are considered. Failures are logged and retried on the next
 // reconcile; they never fail the reconcile or touch a referenced object.
-func (r *KeaDhcp4ServerReconciler) collectStaleHAConfigs(ctx context.Context, server *keav1alpha1.KeaDhcp4Server,
+func (r *KeaDhcp4ServerReconciler) collectStaleHAConfigs(ctx context.Context, server client.Object,
 	component string, sts *appsv1.StatefulSet) {
 	logger := log.FromContext(ctx)
 	keepNames := map[string]bool{}
@@ -99,9 +98,9 @@ func (r *KeaDhcp4ServerReconciler) collectStaleHAConfigs(ctx context.Context, se
 		}
 	}
 
-	selector := client.MatchingLabels(resources.CommonLabels(server.Name, component))
+	selector := client.MatchingLabels(resources.CommonLabels(server.GetName(), component))
 	pods := &corev1.PodList{}
-	if err := r.reader().List(ctx, pods, client.InNamespace(server.Namespace), selector); err != nil {
+	if err := r.reader().List(ctx, pods, client.InNamespace(server.GetNamespace()), selector); err != nil {
 		logger.Error(err, "listing pods before removing stale configuration revisions; will retry")
 		return
 	}
@@ -112,11 +111,11 @@ func (r *KeaDhcp4ServerReconciler) collectStaleHAConfigs(ctx context.Context, se
 	stale := staleConfigObjects(server, component)
 	cms := &corev1.ConfigMapList{}
 	secrets := &corev1.SecretList{}
-	if err := r.List(ctx, cms, client.InNamespace(server.Namespace), selector); err != nil {
+	if err := r.List(ctx, cms, client.InNamespace(server.GetNamespace()), selector); err != nil {
 		logger.Error(err, "listing ConfigMaps for configuration cleanup; will retry")
 		return
 	}
-	if err := r.List(ctx, secrets, client.InNamespace(server.Namespace), selector); err != nil {
+	if err := r.List(ctx, secrets, client.InNamespace(server.GetNamespace()), selector); err != nil {
 		logger.Error(err, "listing Secrets for configuration cleanup; will retry")
 		return
 	}
@@ -145,8 +144,8 @@ func (r *KeaDhcp4ServerReconciler) collectStaleHAConfigs(ctx context.Context, se
 // label) and the in-place objects of releases before staging
 // (<cr>-<component>-<ordinal> and <cr>-<component>-config-<ordinal>).
 // The standalone ConfigMap and Secret never match.
-func staleConfigObjects(server *keav1alpha1.KeaDhcp4Server, component string) func(client.Object, string, map[string]bool, map[string]bool) bool {
-	legacy := regexp.MustCompile(fmt.Sprintf(`^%s-%s-(config-)?[0-9]+$`, regexp.QuoteMeta(server.Name), regexp.QuoteMeta(component)))
+func staleConfigObjects(server client.Object, component string) func(client.Object, string, map[string]bool, map[string]bool) bool {
+	legacy := regexp.MustCompile(fmt.Sprintf(`^%s-%s-(config-)?[0-9]+$`, regexp.QuoteMeta(server.GetName()), regexp.QuoteMeta(component)))
 	return func(obj client.Object, kind string, keepNames, keepRevs map[string]bool) bool {
 		if !metav1.IsControlledBy(obj, server) || keepNames[kind+obj.GetName()] {
 			return false
