@@ -81,7 +81,7 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	logger.Info("reconciling KeaDhcp6Server", "name", server.Name)
 
-	// Preserve legacy peer URLs on existing single-replica upgrades.
+	// 2. Auto-fill empty HA peer URLs from the StatefulSet naming convention.
 	component := "dhcp6"
 	if server.Spec.HighAvailability != nil {
 		haPort, _ := kea.HAListenerPort(server.Spec.HighAvailability, server.Spec.ControlSocket)
