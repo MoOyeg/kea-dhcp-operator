@@ -36,6 +36,19 @@ oc get pods -n kea-dhcp-operator -l control-plane=controller-manager
 
 The operator auto-creates the `kea-system` namespace and (on OpenShift) the `kea-dhcp` SCC.
 
+#### Optional single-namespace mode
+
+Pass `--watch-namespace=kea-system` to the manager to scope namespaced
+informers, including Secrets, to one existing namespace. Omitting the flag
+retains cluster-wide watches. An explicit empty value is invalid.
+Provision the namespace and any required OpenShift SCCs and roles first:
+scoped startup skips cluster bootstrap.
+
+The cache is not an authorization boundary. Replace the manager's global
+ClusterRoleBinding with a RoleBinding in the watched namespace and audit
+the bound rules for direct reads and writes. Keep leader election permissions
+in the operator namespace. Do not grant cluster-wide Secret access.
+
 ### 2. Deploy a DHCPv4 Server
 
 ```yaml
