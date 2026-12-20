@@ -65,6 +65,12 @@ jobs:
         # An explicit bash shell runs with pipefail, so tee keeps test failures.
         shell: bash
         run: go test ./internal/kea/ -count=1 -v 2>&1 | tee kea-parser.log
+      - name: Check authenticated probes with dropped capabilities
+        env:
+          KEA_CONFIG_CHECK: "1"
+          KEA_IMAGE_TAG: "3.2.1"
+        shell: bash
+        run: go test ./internal/kea/ -run '^TestAuthenticatedProbesAgainstKea$' -count=1 -v 2>&1 | tee -a kea-parser.log
       - name: Kea images checked
         if: always()
         run: |

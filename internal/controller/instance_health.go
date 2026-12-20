@@ -243,7 +243,14 @@ func (c instanceCollector) instance(ctx context.Context, pod *corev1.Pod, compon
 	}
 	ctx, cancel := context.WithTimeout(ctx, execTimeout)
 	defer cancel()
-	out, err := c.exec.Exec(ctx, pod.Namespace, pod.Name, component, health.StatusCommand(health.Port(component)))
+	port := health.Port(component)
+	command := health.StatusCommand(port)
+	for _, container := range pod.Spec.Containers {
+		if container.Name == component && health.Kea32OrLater(container.Image) {
+			command = health.AuthStatus(port)
+		}
+	}
+	out, err := c.exec.Exec(ctx, pod.Namespace, pod.Name, component, command)
 	if err != nil {
 		if isForbidden(err) {
 			return unknown(reasonStatusCollectionDenied,

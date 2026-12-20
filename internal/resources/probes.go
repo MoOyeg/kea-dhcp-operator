@@ -17,12 +17,14 @@ limitations under the License.
 package resources
 
 import (
+	"strings"
+
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/openshift/ocp-kea-dhcp/internal/health"
 )
 
-// Probe timing. Every probe runs one status-get, bounded by wget -T, inside
+// Probe timing. Every probe runs one status-get, bounded by wget -T or nc -w, inside
 // TimeoutSeconds.
 const (
 	readinessTimeoutSeconds = health.RequestTimeoutSeconds + 1
@@ -64,7 +66,20 @@ func withKeaProbes(c *corev1.Container, component string) {
 			FailureThreshold: failures,
 		}
 	}
-	c.StartupProbe = exec(health.LivenessCommand(port), livenessTimeoutSeconds, startupPeriodSeconds, startupFailureThreshold)
-	c.LivenessProbe = exec(health.LivenessCommand(port), livenessTimeoutSeconds, livenessPeriodSeconds, livenessFailureThreshold)
-	c.ReadinessProbe = exec(health.ReadinessCommand(component), readinessTimeoutSeconds, readinessPeriodSeconds, readinessFailureThreshold)
+	// ISC 3.2.1 installs these executables with mode 0754. With DAC_OVERRIDE
+	// dropped, even uid 0 needs the executable group. Leave custom images alone.
+	ref, _, _ := strings.Cut(c.Image, "@")
+	binary := strings.TrimPrefix(DefaultCommandForComponent(component), "/usr/sbin/")
+	if c.SecurityContext != nil && c.SecurityContext.RunAsGroup == nil && ref == "docker.cloudsmith.io/isc/docker/"+binary+":3.2.1" {
+		gid := int64(101)
+		c.SecurityContext.RunAsGroup = &gid
+	}
+	live, ready := health.LivenessCommand(port), health.ReadinessCommand(component)
+	if health.Kea32OrLater(c.Image) {
+		c.Command = withShellPrefix(c.Command, health.InitAuth)
+		live, ready = health.AuthLiveness(port), health.AuthReadiness(component)
+	}
+	c.StartupProbe = exec(live, livenessTimeoutSeconds, startupPeriodSeconds, startupFailureThreshold)
+	c.LivenessProbe = exec(live, livenessTimeoutSeconds, livenessPeriodSeconds, livenessFailureThreshold)
+	c.ReadinessProbe = exec(ready, readinessTimeoutSeconds, readinessPeriodSeconds, readinessFailureThreshold)
 }

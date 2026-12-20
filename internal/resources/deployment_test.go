@@ -234,3 +234,24 @@ func TestDeploymentNADScriptWithConfigSecretReachesKea(t *testing.T) {
 		t.Fatalf("script did not reach the Kea exec (err %v):\n%s\n--- script ---\n%s", err, out, script)
 	}
 }
+
+func TestISC321ExecutableGroup(t *testing.T) {
+	replicas := int32(2)
+	for _, component := range []string{ComponentDhcp4, ComponentDhcp6, ComponentDdns} {
+		img := "docker.cloudsmith.io/isc/docker/" + strings.TrimPrefix(DefaultCommandForComponent(component), "/usr/sbin/") + ":3.2.1"
+		for _, image := range []string{img, img + "@sha256:abc", "custom/kea:3.2.1", DefaultImageForComponent(component)} {
+			dep := BuildDeployment(DeploymentParams{Component: component, Image: image, Command: DefaultCommandForComponent(component)})
+			sts := BuildStatefulSet(StatefulSetParams{Component: component, Image: image, Command: DefaultCommandForComponent(component), Replicas: &replicas})
+			for _, pod := range []corev1.PodSpec{dep.Spec.Template.Spec, sts.Spec.Template.Spec} {
+				gid := pod.Containers[0].SecurityContext.RunAsGroup
+				if strings.HasPrefix(image, img) {
+					if gid == nil || *gid != 101 {
+						t.Errorf("missing executable group for %s", image)
+					}
+				} else if gid != nil {
+					t.Errorf("overrode group for %s", image)
+				}
+			}
+		}
+	}
+}
