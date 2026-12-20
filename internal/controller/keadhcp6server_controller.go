@@ -459,6 +459,10 @@ func renderDhcp6(renderer *kea.Dhcp6ConfigRenderer, server *keav1alpha1.KeaDhcp6
 	if server.Spec.Replicas != nil {
 		replicas = *server.Spec.Replicas
 	}
+	// All replicas of a Deployment share one rendered HA identity.
+	if server.Spec.HighAvailability != nil && replicas > 1 {
+		return nil, leaseStoragePlan{}, fmt.Errorf("DHCPv6 HA replicas would share this-server-name; configure one server per resource")
+	}
 	storage, err := planLeaseStorage(server.Spec.LeaseStorage, server.Spec.LeaseDatabase, false, replicas)
 	if err != nil {
 		return nil, leaseStoragePlan{}, err
