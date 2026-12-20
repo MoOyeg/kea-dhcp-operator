@@ -375,22 +375,21 @@ func dbSecretNames(dbs ...*keav1alpha1.DatabaseConfig) []string {
 }
 
 func dhcp4SecretNames(s *keav1alpha1.KeaDhcp4Server) []string {
-	dbs := make([]*keav1alpha1.DatabaseConfig, 0, 2+len(s.Spec.HostsDatabases))
-	dbs = append(dbs, s.Spec.LeaseDatabase, s.Spec.HostsDatabase)
-	for i := range s.Spec.HostsDatabases {
-		dbs = append(dbs, &s.Spec.HostsDatabases[i])
-	}
-	return dbSecretNames(dbs...)
+	return databaseSecretNames(s.Spec.LeaseDatabase, s.Spec.HighAvailability, s.Spec.Replicas, s.Spec.HostsDatabase, s.Spec.HostsDatabases)
 }
 
 func dhcp6SecretNames(s *keav1alpha1.KeaDhcp6Server) []string {
-	dbs := peerLeaseDBs(s)
+	return databaseSecretNames(s.Spec.LeaseDatabase, s.Spec.HighAvailability, s.Spec.Replicas, s.Spec.HostsDatabase, s.Spec.HostsDatabases)
+}
+
+func databaseSecretNames(db *keav1alpha1.DatabaseConfig, ha *keav1alpha1.HAConfig, replicas *int32, hosts *keav1alpha1.DatabaseConfig, others []keav1alpha1.DatabaseConfig) []string {
+	dbs := peerLeaseDBs(db, ha, replicas)
 	if dbs == nil {
-		dbs = append(dbs, s.Spec.LeaseDatabase)
+		dbs = append(dbs, db)
 	}
-	dbs = append(dbs, s.Spec.HostsDatabase)
-	for i := range s.Spec.HostsDatabases {
-		dbs = append(dbs, &s.Spec.HostsDatabases[i])
+	dbs = append(dbs, hosts)
+	for i := range others {
+		dbs = append(dbs, &others[i])
 	}
 	return dbSecretNames(dbs...)
 }

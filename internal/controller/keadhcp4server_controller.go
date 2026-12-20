@@ -619,7 +619,11 @@ func renderDhcp4(renderer *kea.Dhcp4ConfigRenderer, server *keav1alpha1.KeaDhcp4
 		return nil, nil, leaseStoragePlan{}, err
 	}
 	if haEnabled {
-		plan, err := planHAConfigs(renderer, server.Spec.HighAvailability, replicas)
+		perPeer, err := postgresRenderer(renderer, server.Spec.LeaseDatabase, server.Spec.HighAvailability, &replicas)
+		if err != nil {
+			return nil, nil, storage, err
+		}
+		plan, err := planHAConfigs(perPeer, server.Spec.HighAvailability, replicas)
 		return plan, nil, storage, err
 	}
 	configJSON, err := renderer.RenderJSON()
@@ -862,13 +866,7 @@ func computeNADAddresses(subnetCIDR string, replicas int) []string {
 // dhcp4CredentialEnv builds the SecretKeyRef env vars for every database that
 // references credentials and points the renderer at their placeholders.
 func dhcp4CredentialEnv(server *keav1alpha1.KeaDhcp4Server, renderer *kea.Dhcp4ConfigRenderer) []corev1.EnvVar {
-	var secretEnvVars []corev1.EnvVar
-
-	if server.Spec.LeaseDatabase != nil && server.Spec.LeaseDatabase.CredentialsSecretRef != nil {
-		envs, userPh, passPh := dbCredentialEnvVars("KEA_LEASE_DB", server.Spec.LeaseDatabase)
-		secretEnvVars = append(secretEnvVars, envs...)
-		renderer.LeaseDBCreds = kea.DBCredentials{User: userPh, Password: passPh}
-	}
+	secretEnvVars := leaseCredentialEnv(server.Spec.LeaseDatabase, server.Spec.HighAvailability, server.Spec.Replicas, &renderer.LeaseDBCreds)
 	if server.Spec.HostsDatabase != nil && server.Spec.HostsDatabase.CredentialsSecretRef != nil {
 		envs, userPh, passPh := dbCredentialEnvVars("KEA_HOSTS_DB", server.Spec.HostsDatabase)
 		secretEnvVars = append(secretEnvVars, envs...)
