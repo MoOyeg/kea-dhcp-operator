@@ -46,6 +46,9 @@ func TestManagedDhcp6Pair(t *testing.T) {
 	n := int32(2)
 	s.Spec.Replicas = &n
 	s.Spec.InterfacesConfig.Interfaces = []string{}
+	s.Spec.Placement = &api.PodPlacement{Affinity: &core.Affinity{PodAntiAffinity: &core.PodAntiAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: []core.PodAffinityTerm{{TopologyKey: "kubernetes.io/hostname"}},
+	}}}
 	s.Spec.HighAvailability = &api.HAConfig{Mode: "hot-standby", ThisServerName: "first", Peers: []api.HAPeer{
 		{Name: "first", Role: "primary"}, {Name: "second", Role: "standby"},
 	}}
@@ -65,6 +68,9 @@ func TestManagedDhcp6Pair(t *testing.T) {
 		t.Fatalf("expected one StatefulSet: %v", err)
 	}
 	spec := sets.Items[0].Spec
+	if len(spec.Template.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 1 {
+		t.Fatal("lost required anti-affinity")
+	}
 	if len(spec.VolumeClaimTemplates) != 1 || *spec.Replicas != 2 || spec.PodManagementPolicy != apps.ParallelPodManagement {
 		t.Fatal("missing parallel peers or per-peer storage")
 	}
@@ -86,6 +92,9 @@ func TestManagedDhcp6Pair(t *testing.T) {
 	ids := map[string]bool{}
 	for i, name := range []string{"first", "second"} {
 		cfg := configs.Items[i].Data["kea-dhcp6.conf"]
+		if !strings.Contains(strings.ReplaceAll(cfg, " ", ""), `"service-sockets-max-retries":15`) {
+			t.Fatal("missing socket binding retries")
+		}
 		if os.Getenv("KEA_CONFIG_CHECK") == "1" {
 			for j := range 2 {
 				cfg = strings.ReplaceAll(cfg, fmt.Sprintf("pair-dhcp6-%d.pair-dhcp6-hl.%s.svc.cluster.local", j, s.Namespace), fmt.Sprintf("127.0.0.%d", j+1))
