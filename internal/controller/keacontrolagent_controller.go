@@ -68,6 +68,10 @@ func (r *KeaControlAgentReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
+	if !agent.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
 	logger.Info("reconciling KeaControlAgent", "name", agent.Name)
 
 	// The Control Agent is deprecated and has no default image. The CRD
