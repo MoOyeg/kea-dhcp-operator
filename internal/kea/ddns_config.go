@@ -84,7 +84,7 @@ func (r *DdnsConfigRenderer) RenderJSON() ([]byte, error) {
 	}
 
 	// Control sockets
-	if err := renderControlSockets(ddns, s.ControlSocket, health.PortDdns, r.OmitProbeSocket); err != nil {
+	if err := renderControlSockets(ddns, s.ControlSocket, health.PortDdns, r.OmitProbeSocket, s.Container.Image); err != nil {
 		return nil, err
 	}
 

@@ -165,3 +165,93 @@ func quoteAll(args []string) []string {
 	}
 	return out
 }
+
+func TestAuthenticatedProbesAgainstKea(t *testing.T) {
+	k := keaContainerCheck(t)
+	if os.Getenv("KEA_IMAGE_TAG") != "3.2.1" {
+		t.Skip("requires the ISC 3.2.1 images")
+	}
+	network := fmt.Sprintf("kea-auth-%d", os.Getpid())
+	if out, err := exec.Command(k.podman, "network", "create", "--internal", "--ipv6", network).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	t.Cleanup(func() {
+		if err := exec.Command(k.podman, "network", "rm", network).Run(); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, component := range []string{resources.ComponentDhcp4, resources.ComponentDhcp6, resources.ComponentDdns} {
+		t.Run(component, func(t *testing.T) {
+			image := k.image(t, component)
+			container := keav1alpha1.ContainerConfig{Image: image}
+			var data []byte
+			var err error
+			switch component {
+			case resources.ComponentDhcp4:
+				data, err = NewDhcp4ConfigRenderer(&keav1alpha1.KeaDhcp4ServerSpec{Container: container, InterfacesConfig: keav1alpha1.InterfacesConfig{Interfaces: []string{"eth0"}, DHCPSocketType: testDHCPSocketUDP}}).RenderJSON()
+			case resources.ComponentDhcp6:
+				data, err = NewDhcp6ConfigRenderer(&keav1alpha1.KeaDhcp6ServerSpec{Container: container, InterfacesConfig: keav1alpha1.InterfacesConfig{Interfaces: []string{"eth0"}}}).RenderJSON()
+			case resources.ComponentDdns:
+				data, err = NewDdnsConfigRenderer(&keav1alpha1.KeaDhcpDdnsSpec{Container: container, IPAddress: testLoopbackIP}).RenderJSON()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := resources.ConfigFileName(component)
+			c := resources.BuildDeployment(resources.DeploymentParams{Component: component, Image: image, Command: resources.DefaultCommandForComponent(component), ConfigFileName: cfg}).Spec.Template.Spec.Containers[0]
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, cfg), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			name := fmt.Sprintf("%s-%s", network, component)
+			if c.SecurityContext.RunAsGroup == nil {
+				t.Fatal("missing Kea group")
+			}
+			args := []string{"run", "-d", "-v", t.TempDir() + ":/var/run/kea:z", "-v", t.TempDir() + ":/var/lib/kea:z", "--network", network, "--name", name, "--cap-drop=ALL", "--user", fmt.Sprintf("0:%d", *c.SecurityContext.RunAsGroup), "-v", dir + ":/etc/kea:ro,z"}
+			for _, capability := range c.SecurityContext.Capabilities.Add {
+				args = append(args, "--cap-add", string(capability))
+			}
+			args = append(args, "--entrypoint", c.Command[0], image)
+			if out, err := exec.Command(k.podman, append(args, c.Command[1:]...)...).CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			t.Cleanup(func() {
+				if t.Failed() {
+					out, _ := exec.Command(k.podman, "logs", name).CombinedOutput()
+					t.Log(string(out))
+				}
+				if err := exec.Command(k.podman, "rm", "-f", name).Run(); err != nil {
+					t.Error(err)
+				}
+			})
+			run := func(cmd []string) ([]byte, error) {
+				return exec.Command(k.podman, append([]string{podmanExec, name}, cmd...)...).CombinedOutput()
+			}
+			deadline := time.Now().Add(20 * time.Second)
+			for {
+				if _, err := run(c.ReadinessProbe.Exec.Command); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("readiness probe timed out")
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+			if _, err := run(c.LivenessProbe.Exec.Command); err != nil {
+				t.Fatal(err)
+			}
+			port := health.Port(component)
+			if _, err := run(health.StatusCommand(port)); err == nil {
+				t.Fatal("anonymous status-get succeeded")
+			}
+			out, err := run(health.AuthStatus(port))
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, err := health.Parse(out)
+			if err != nil || !health.Assess(status, health.ChecksDHCPService(component)).Ready {
+				t.Fatalf("status-get: %v %s", err, out)
+			}
+		})
+	}
+}

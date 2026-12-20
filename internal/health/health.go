@@ -21,15 +21,55 @@ limitations under the License.
 //
 // The Kea 3.0.2 images have BusyBox wget, whose nc cannot reach a UNIX
 // socket, and no curl, socat or Python; a Kea HTTP control socket only
-// accepts POST, so an httpGet probe cannot be used. Everything here runs
-// BusyBox wget against 127.0.0.1.
+// accepts POST, so an httpGet probe cannot be used. Kea 3.2 requires authentication,
+// so its loopback probes use BusyBox nc with headers on stdin.
 package health
 
 import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/util/version"
 )
+
+// Kea32OrLater recognizes explicit version tags, including mirrored images.
+func Kea32OrLater(image string) bool {
+	ref, _, _ := strings.Cut(image, "@")
+	_, tag, ok := strings.Cut(ref[strings.LastIndexByte(ref, '/')+1:], ":")
+	if !ok {
+		return false
+	}
+	v, err := version.ParseGeneric(tag)
+	return err == nil && v.AtLeast(version.MustParseGeneric("3.2"))
+}
+
+const AuthPath = "/var/run/kea/probe.auth"
+
+// Create a fresh per-process credential. Do not put it in the pod spec or argv.
+const InitAuth = `(umask 077; rm -f /var/run/kea/probe.auth && set -C && token=$(head -c 30 /dev/urandom | base64) && test "${#token}" -eq 40 && printf 'probe:%s' "$token" > ` + AuthPath + `) || exit 1; `
+
+// Authenticate only to the loopback control socket. Feed the header over
+// stdin rather than exposing it in wget arguments.
+func authenticatedRequest(port int32, timeout int) string {
+	return fmt.Sprintf(`auth=$(base64 < %s) || exit 1
+reply=$(printf 'POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic %%s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "$auth" | nc -w %d 127.0.0.1 %d) || exit 1
+case "$reply" in "HTTP/1.1 200 "*|"HTTP/1.0 200 "*) ;; *) exit 1;; esac
+sep=$(printf '\r\n\r\n.')
+body=${reply#*"${sep%%.}"}
+test "$body" != "$reply" && test -n "$body" || exit 1
+`, AuthPath, len(statusGet), statusGet, timeout, port)
+}
+
+// AuthStatus returns the JSON response for the operator.
+func AuthStatus(port int32) []string {
+	return []string{"sh", "-c", authenticatedRequest(port, RequestTimeoutSeconds) + `printf '%s' "$body"`}
+}
+
+// AuthLiveness checks reachability without depending on DHCP availability.
+func AuthLiveness(port int32) []string {
+	return []string{"sh", "-c", authenticatedRequest(port, LivenessTimeoutSeconds)}
+}
 
 // Address is the probe control socket's address. Only processes in the pod
 // (and, with hostNetwork, on the node) can reach it.
@@ -138,14 +178,29 @@ const (
 // besides wget. It prints the reason, which the kubelet records in the
 // probe failure event.
 func ReadinessCommand(component string) []string {
+	return readiness(component, false)
+}
+
+// AuthReadiness applies the standard readiness rules to the authenticated response.
+func AuthReadiness(component string) []string {
+	return readiness(component, true)
+}
+
+func readiness(component string, auth bool) []string {
 	port := Port(component)
 	if !ChecksDHCPService(component) {
+		if auth {
+			return AuthLiveness(port)
+		}
 		return LivenessCommand(port)
 	}
 	q := func(s string) string { return "'" + s + "'" }
-	script := strings.Join([]string{
-		"s=$(" + strings.Join(quoteAll(wgetArgs(port, "-", RequestTimeoutSeconds)), " ") + " 2>&1) || " +
-			"{ echo " + q(ReasonNotResponding+": no answer to status-get on "+url(port)+": ") + `"$s"; exit 1; }`,
+	fetch := "s=$(" + strings.Join(quoteAll(wgetArgs(port, "-", RequestTimeoutSeconds)), " ") + " 2>&1) || " +
+		"{ echo " + q(ReasonNotResponding+": no answer to status-get on "+url(port)+": ") + `"$s"; exit 1; }`
+	if auth {
+		fetch = authenticatedRequest(port, RequestTimeoutSeconds) + "s=$body"
+	}
+	script := strings.Join([]string{fetch,
 		`case "$s" in *` + q(`"result": 0`) + `*) ;; *) echo ` + q(ReasonStatusGetFailed+": ") + `"$s"; exit 1;; esac`,
 		`case "$s" in *` + q(`"status": "ready"`) + `*) ;; *) echo ` + q(ReasonSocketsNotReady+": the DHCP sockets are not open") + `; exit 1;; esac`,
 		`case "$s" in *` + q(`"disabled-by-db-connection": [  ]`) + `*) ;; *) echo ` + q(ReasonDatabaseUnavailable+": DHCP service is disabled until the database connection is restored") + `; exit 1;; esac`,

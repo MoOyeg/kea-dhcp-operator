@@ -157,7 +157,7 @@ func (r *Dhcp6ConfigRenderer) renderJSONInternal(serverNameOverride string) ([]b
 
 	// Render the control sockets. Unix sockets don't conflict with the HA
 	// http-dedicated-listener and are needed for stork-agent monitoring.
-	if err := renderControlSockets(dhcp6, s.ControlSocket, health.PortDhcp6, r.OmitProbeSocket); err != nil {
+	if err := renderControlSockets(dhcp6, s.ControlSocket, health.PortDhcp6, r.OmitProbeSocket, s.Container.Image); err != nil {
 		return nil, err
 	}
 
