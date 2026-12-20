@@ -81,7 +81,7 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	logger.Info("reconciling KeaDhcp6Server", "name", server.Name)
 
-	// 2. Auto-fill empty HA peer URLs from the StatefulSet naming convention.
+	// Preserve legacy peer URLs on existing single-replica upgrades.
 	component := "dhcp6"
 	if server.Spec.HighAvailability != nil {
 		haPort, _ := kea.HAListenerPort(server.Spec.HighAvailability, server.Spec.ControlSocket)
@@ -458,6 +458,10 @@ func renderDhcp6(renderer *kea.Dhcp6ConfigRenderer, server *keav1alpha1.KeaDhcp6
 	replicas := int32(1)
 	if server.Spec.Replicas != nil {
 		replicas = *server.Spec.Replicas
+	}
+	// All replicas of a Deployment share one rendered HA identity.
+	if server.Spec.HighAvailability != nil && replicas > 1 {
+		return nil, leaseStoragePlan{}, fmt.Errorf("DHCPv6 HA replicas would share this-server-name; configure one server per resource")
 	}
 	storage, err := planLeaseStorage(server.Spec.LeaseStorage, server.Spec.LeaseDatabase, false, replicas)
 	if err != nil {
