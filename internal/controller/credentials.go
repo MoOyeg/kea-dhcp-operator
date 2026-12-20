@@ -384,8 +384,11 @@ func dhcp4SecretNames(s *keav1alpha1.KeaDhcp4Server) []string {
 }
 
 func dhcp6SecretNames(s *keav1alpha1.KeaDhcp6Server) []string {
-	dbs := make([]*keav1alpha1.DatabaseConfig, 0, 2+len(s.Spec.HostsDatabases))
-	dbs = append(dbs, s.Spec.LeaseDatabase, s.Spec.HostsDatabase)
+	dbs := peerLeaseDBs(s)
+	if dbs == nil {
+		dbs = append(dbs, s.Spec.LeaseDatabase)
+	}
+	dbs = append(dbs, s.Spec.HostsDatabase)
 	for i := range s.Spec.HostsDatabases {
 		dbs = append(dbs, &s.Spec.HostsDatabases[i])
 	}

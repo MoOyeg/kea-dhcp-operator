@@ -371,7 +371,7 @@ ip_last=$((d + ordinal + 2)); `+
 		VolumeMounts:    mainVolumeMounts,
 		SecurityContext: securityContext,
 	}
-	withKeaProbes(&mainContainer, p.Component)
+	configureProbes(&mainContainer, p.Component, true)
 
 	containers := []corev1.Container{mainContainer}
 

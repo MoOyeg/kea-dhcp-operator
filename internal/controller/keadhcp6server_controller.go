@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
@@ -446,7 +447,12 @@ func (r *KeaDhcp6ServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 func dhcp6CredentialEnv(server *keav1alpha1.KeaDhcp6Server, renderer *kea.Dhcp6ConfigRenderer) []corev1.EnvVar {
 	var secretEnvVars []corev1.EnvVar
 
-	if server.Spec.LeaseDatabase != nil && server.Spec.LeaseDatabase.CredentialsSecretRef != nil {
+	if dbs := peerLeaseDBs(server); dbs != nil {
+		for i, db := range dbs {
+			envs, _, _ := dbCredentialEnvVars(fmt.Sprintf("KEA_LEASE_DB_%d", i), db)
+			secretEnvVars = append(secretEnvVars, envs...)
+		}
+	} else if server.Spec.LeaseDatabase != nil && server.Spec.LeaseDatabase.CredentialsSecretRef != nil {
 		envs, userPh, passPh := dbCredentialEnvVars("KEA_LEASE_DB", server.Spec.LeaseDatabase)
 		secretEnvVars = append(secretEnvVars, envs...)
 		renderer.LeaseDBCreds = kea.DBCredentials{User: userPh, Password: passPh}
@@ -496,13 +502,62 @@ func planDhcp6HA(renderer *kea.Dhcp6ConfigRenderer, server *keav1alpha1.KeaDhcp6
 	if ha == nil || s.Replicas == nil || *s.Replicas != 2 || len(ha.Peers) != 2 || ha.Mode != "hot-standby" || ha.Peers[0].Role != "primary" || ha.Peers[1].Role != "standby" {
 		return nil, leaseStoragePlan{}, fmt.Errorf("managed DHCPv6 requires two hot-standby peers ordered primary, standby")
 	}
-	storage, err := planLeaseStorage(s.LeaseStorage, s.LeaseDatabase, true, 2)
+	var perPeer haConfigRenderer = renderer
+	db := s.LeaseDatabase
+	if db != nil && db.Type == keav1alpha1.DatabaseTypePostgreSQL {
+		dbs := peerLeaseDBs(server)
+		if len(dbs) != 2 || dbs[0].Name == dbs[1].Name || dbs[0].CredentialsSecretRef.Name == dbs[1].CredentialsSecretRef.Name {
+			return nil, leaseStoragePlan{}, fmt.Errorf("DHCPv6 HA PostgreSQL requires distinct database and credential Secret names using {peer}")
+		}
+		for _, d := range dbs {
+			if len(d.Name) > 63 {
+				return nil, leaseStoragePlan{}, fmt.Errorf("expanded PostgreSQL name exceeds 63 bytes")
+			}
+		}
+		perPeer = peerRenderer{renderer, dbs}
+		db = nil // The per-peer claim persists the DUID, not database leases.
+	}
+	storage, err := planLeaseStorage(s.LeaseStorage, db, true, 2)
 	if err != nil {
 		return nil, storage, err
 	}
 	if storage.claim == nil {
 		return nil, storage, fmt.Errorf("managed DHCPv6 requires ClaimTemplate for persistent DUID and leases")
 	}
-	plan, err := planHAConfigs(renderer, ha, 2)
+	plan, err := planHAConfigs(perPeer, ha, 2)
 	return plan, storage, err
+}
+
+func peerLeaseDBs(s *keav1alpha1.KeaDhcp6Server) []*keav1alpha1.DatabaseConfig {
+	db, ha := s.Spec.LeaseDatabase, s.Spec.HighAvailability
+	if db == nil || db.Type != keav1alpha1.DatabaseTypePostgreSQL || db.CredentialsSecretRef == nil || ha == nil || len(ha.Peers) != 2 || s.Spec.Replicas == nil || *s.Spec.Replicas != 2 {
+		return nil
+	}
+	var out []*keav1alpha1.DatabaseConfig
+	for _, p := range ha.Peers {
+		d := db.DeepCopy()
+		d.Name = strings.ReplaceAll(d.Name, "{peer}", p.Name)
+		d.CredentialsSecretRef.Name = strings.ReplaceAll(d.CredentialsSecretRef.Name, "{peer}", p.Name)
+		out = append(out, d)
+	}
+	return out
+}
+
+type peerRenderer struct {
+	base *kea.Dhcp6ConfigRenderer
+	dbs  []*keav1alpha1.DatabaseConfig
+}
+
+func (p peerRenderer) RenderJSONWithServerName(name string) ([]byte, error) {
+	for i, peer := range p.base.Spec.HighAvailability.Peers {
+		if peer.Name == name {
+			r := *p.base
+			r.Spec = p.base.Spec.DeepCopy()
+			r.Spec.LeaseDatabase = p.dbs[i]
+			_, user, password := dbCredentialEnvVars(fmt.Sprintf("KEA_LEASE_DB_%d", i), p.dbs[i])
+			r.LeaseDBCreds = kea.DBCredentials{User: user, Password: password}
+			return r.RenderJSONWithServerName(name)
+		}
+	}
+	return nil, fmt.Errorf("unknown DHCPv6 peer %q", name)
 }

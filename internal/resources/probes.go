@@ -51,6 +51,10 @@ const (
 // container of a component that has a probe control socket (all but the
 // deprecated Control Agent).
 func withKeaProbes(c *corev1.Container, component string) {
+	configureProbes(c, component, false)
+}
+
+func configureProbes(c *corev1.Container, component string, managedHA bool) {
 	port := health.Port(component)
 	if port == 0 {
 		return
@@ -66,5 +70,9 @@ func withKeaProbes(c *corev1.Container, component string) {
 	}
 	c.StartupProbe = exec(health.LivenessCommand(port), livenessTimeoutSeconds, startupPeriodSeconds, startupFailureThreshold)
 	c.LivenessProbe = exec(health.LivenessCommand(port), livenessTimeoutSeconds, livenessPeriodSeconds, livenessFailureThreshold)
-	c.ReadinessProbe = exec(health.ReadinessCommand(component), readinessTimeoutSeconds, readinessPeriodSeconds, readinessFailureThreshold)
+	cmd := health.ReadinessCommand(component)
+	if component == ComponentDhcp6 && managedHA {
+		cmd = health.DHCP6HAReadiness()
+	}
+	c.ReadinessProbe = exec(cmd, readinessTimeoutSeconds, readinessPeriodSeconds, readinessFailureThreshold)
 }
