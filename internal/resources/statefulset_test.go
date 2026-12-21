@@ -70,3 +70,18 @@ func TestBuildStatefulSet_Deterministic(t *testing.T) {
 		prev = idx
 	}
 }
+
+func TestOptInNADAnnouncement(t *testing.T) {
+	for _, addresses := range []map[int]string{nil, {0: "10.200.0.10", 1: "10.200.0.11"}} {
+		p := StatefulSetParams{CRName: testCRName, Namespace: testNamespace, Component: ComponentDhcp4, Command: DefaultCommandForComponent(ComponentDhcp4), ConfigMapNames: testSTSConfigMaps(), NADInterface: testNADIface, NADSubnet: testNADSubnet, PeerAddresses: addresses}
+		script := func() string { return strings.Join(BuildStatefulSet(p).Spec.Template.Spec.Containers[0].Command, " ") }
+		if strings.Contains(script(), "arping") {
+			t.Fatal("unexpected default announcement")
+		}
+		p.PodAnnotations = map[string]string{AnnounceNADAddress: "true"}
+		cmd := script()
+		if !strings.Contains(cmd, "arping -q -U -c 1 -w 1 -I "+testNADIface) || strings.Index(cmd, "arping") < strings.Index(cmd, "ip addr add") || strings.Contains(cmd, "%!") {
+			t.Fatal(cmd)
+		}
+	}
+}
