@@ -247,7 +247,7 @@ func TestUDP6ListenerCheck(t *testing.T) {
 	} {
 		p := DeploymentParams{Component: tc.component, HostNetwork: tc.host}
 		if tc.enabled {
-			p.PodAnnotations = map[string]string{checkUDP6Annotation: "true"}
+			p.PodAnnotations = map[string]string{checkUDP6Annotation: valueTrue}
 		}
 		c := BuildDeployment(p).Spec.Template.Spec.Containers[0]
 		if strings.HasSuffix(c.ReadinessProbe.Exec.Command[2], udp6ListenerCheck) != tc.want {
