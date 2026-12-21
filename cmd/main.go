@@ -64,11 +64,11 @@ func init() {
 }
 
 func main() {
-	noSecretWatch := flag.Bool("disable-secret-watch", false, "Read Secrets directly; reconcile after rotation")
 	var metricsAddr string
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
+	noSecretWatch := flag.Bool("disable-secret-watch", false, "Read Secrets directly; reconcile after rotation")
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -134,22 +134,23 @@ func main() {
 
 	// The KeaStorkServer controller watches stork-agent pods. Cache only the pods
 	// labelled with their Stork server, not every pod in the cluster.
+	var clientOptions client.Options
+	if *noSecretWatch {
+		clientOptions.Cache = &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}}}
+	}
+
 	storkAgentPods, err := labels.NewRequirement(resources.LabelStorkServer, selection.Exists, nil)
 	if err != nil {
 		setupLog.Error(err, "unable to build stork-agent pod selector")
 		os.Exit(1)
 	}
 
-	var clientOptions client.Options
-	if *noSecretWatch {
-		clientOptions.Cache = &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}}}
-	}
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Client: clientOptions,
 		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
 			&corev1.Pod{}: {Label: labels.NewSelector().Add(*storkAgentPods)},
 		}},
 		Scheme:                 scheme,
+		Client:                 clientOptions,
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
