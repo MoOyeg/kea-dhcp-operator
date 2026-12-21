@@ -512,11 +512,15 @@ func fillPeerURLs(ha *keav1alpha1.HAConfig, namespace, crName, component string,
 	if ha == nil {
 		return
 	}
+	scheme := httpSocketType
+	if ha.TLS != nil {
+		scheme = "https"
+	}
 	stsName := resources.StatefulSetName(crName, component)
 	hlSvcName := resources.HeadlessServiceName(crName, component)
 	for i := range ha.Peers {
 		if ha.Peers[i].URL == "" {
-			ha.Peers[i].URL = fmt.Sprintf("http://%s-%d.%s.%s.svc.cluster.local:%d/",
+			ha.Peers[i].URL = fmt.Sprintf("%s://%s-%d.%s.%s.svc.cluster.local:%d/", scheme,
 				stsName, i, hlSvcName, namespace, port)
 		}
 	}
@@ -549,3 +553,5 @@ func mergeOperatorAnnotations(obj metav1.Object, owned map[string]string) {
 	}
 	obj.SetAnnotations(annotations)
 }
+
+const httpSocketType = "http"

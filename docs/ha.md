@@ -227,6 +227,20 @@ dhcp4-ha-dhcp4-1   1/1     Running   0          45s
 
 ---
 
+### HA peer mutual TLS
+
+Set `spec.high-availability.tls.secretRef.name` to a Secret in the same namespace
+with `tls.crt`, `tls.key` and the issuing CA bundle `ca.crt`. Use certificates
+suitable for both client and server authentication and covering the peer DNS
+names. Omit `certRequired` or set it to true. Generated peer URLs use HTTPS;
+explicit URLs must use HTTPS and the HA port. This does not secure management
+traffic.
+
+**Upgrade:** older releases mounted this Secret without configuring the HA
+hook. If you already set `tls`, plan a coordinated migration before upgrading:
+the rendered configuration changes and HTTP and HTTPS peers cannot communicate.
+Protect leases before restarting instances with ephemeral storage.
+
 ## Step 4: Verify HA Status
 
 ### 4.1 Check HA State Transitions
