@@ -4,7 +4,7 @@ metadata:
   annotations:
     kea.openshift.io/applied-generation: "0"
     kea.openshift.io/config-revision: 93260cc33c
-    kea.openshift.io/template-revision: "6"
+    kea.openshift.io/template-revision: "7"
   labels:
     app.kubernetes.io/component: dhcp4
     app.kubernetes.io/instance: ha-test

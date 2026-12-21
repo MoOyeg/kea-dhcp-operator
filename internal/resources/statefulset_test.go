@@ -21,6 +21,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 // TestBuildStatefulSet_Deterministic guards against the pod template changing
@@ -68,5 +70,26 @@ func TestBuildStatefulSet_Deterministic(t *testing.T) {
 			t.Fatalf("peer %d out of order in init script (index %d after %d)", i, idx, prev)
 		}
 		prev = idx
+	}
+}
+
+func TestHAHonorsUserAntiAffinity(t *testing.T) {
+	term := corev1.PodAffinityTerm{TopologyKey: "topology.kubernetes.io/zone"}
+	affinity := &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution:  []corev1.PodAffinityTerm{term},
+		PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{Weight: 20, PodAffinityTerm: term}},
+	}}
+	before := affinity.DeepCopy()
+	p := StatefulSetParams{Component: ComponentDhcp4, ConfigMapNames: testSTSConfigMaps(), Affinity: affinity}
+	got := BuildStatefulSet(p).Spec.Template.Spec.Affinity.PodAntiAffinity
+	if !reflect.DeepEqual(got.RequiredDuringSchedulingIgnoredDuringExecution, before.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) {
+		t.Fatal("required anti-affinity lost")
+	}
+	prefs := got.PreferredDuringSchedulingIgnoredDuringExecution
+	if len(prefs) != 2 || prefs[0].Weight != 100 || !reflect.DeepEqual(prefs[1], before.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0]) {
+		t.Fatalf("unexpected preferences: %v", prefs)
+	}
+	if !reflect.DeepEqual(affinity, before) {
+		t.Fatal("mutated user affinity")
 	}
 }

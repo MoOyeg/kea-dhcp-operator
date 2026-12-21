@@ -42,7 +42,8 @@ package resources
 //   - 6: the DHCPv4, DHCPv6 and DHCP-DDNS containers get startup, liveness
 //     and readiness probes against a loopback probe control socket, which
 //     the rendered configuration gains (see internal/health).
-const TemplateRevision = "6"
+//   - 7: HA StatefulSets honor user-specified pod anti-affinity.
+const TemplateRevision = "7"
 
 // LegacyTemplateRevision is the revision of workloads created before the
 // operator recorded one.

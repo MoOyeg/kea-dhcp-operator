@@ -851,3 +851,10 @@ Both peers are started but can't reach each other. Verify:
 1. HTTP control socket port is reachable between pods
 2. Peer URLs in the config point to the correct addresses (check init container DNS resolution logs)
 3. No network policies blocking inter-pod traffic on the control socket port
+
+## HA scheduling on upgrade
+
+Template revision 7 preserves required and preferred pod anti-affinity
+alongside the default host preference. Check node capacity before upgrading:
+a required rule can leave a replica Pending where the old template ignored
+it. The existing restart approval flow applies to held ephemeral leases.
