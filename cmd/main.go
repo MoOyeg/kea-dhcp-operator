@@ -75,7 +75,7 @@ func scopeCache(opts *cache.Options, namespace string) error {
 
 func main() {
 	var cacheOptions cache.Options
-	flag.Func("watch-namespace", "Watch only this pre-provisioned namespace and skip cluster bootstrap", func(ns string) error {
+	flag.Func("watch-namespace", "Watch only this existing namespace; skip bootstrap", func(ns string) error {
 		return scopeCache(&cacheOptions, ns)
 	})
 	var metricsAddr string

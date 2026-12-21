@@ -37,7 +37,11 @@ func TestScopedSecretCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer env.Stop()
+	defer func() {
+		if err := env.Stop(); err != nil {
+			t.Error(err)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	direct, err := client.New(cfg, client.Options{})
@@ -48,7 +52,8 @@ func TestScopedSecretCache(t *testing.T) {
 		if err := direct.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := direct.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "fixture"}}); err != nil {
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "fixture"}}
+		if err := direct.Create(ctx, secret); err != nil {
 			t.Fatal(err)
 		}
 	}

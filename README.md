@@ -44,8 +44,8 @@ retains cluster-wide watches. An explicit empty value is invalid.
 Provision the namespace and any required OpenShift SCCs and roles first:
 scoped startup skips cluster bootstrap.
 
-The cache is not an authorization boundary. Replace the manager's global
-ClusterRoleBinding with a RoleBinding in the watched namespace and audit
+The cache is not an authorization boundary. Replace the manager and pod-exec
+ClusterRoleBindings with RoleBindings in the watched namespace and audit
 the bound rules for direct reads and writes. Keep leader election permissions
 in the operator namespace. Do not grant cluster-wide Secret access.
 
