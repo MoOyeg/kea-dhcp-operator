@@ -769,6 +769,25 @@ udhcpc: lease of 10.200.0.10 obtained from 10.200.0.2, lease time 4000
 
 ---
 
+### Relay ARP after a DHCPv4 HA pod replacement
+
+A secondary address assigned by ordinal may move to a new MAC while the
+relay still considers the old mapping reachable. To send one gratuitous ARP
+after assigning the secondary address, opt in on the DHCPv4 server:
+
+```yaml
+spec:
+  placement:
+    podAnnotations:
+      kea.openshift.io/announce-nad-address: "true"
+```
+
+This applies only to the StatefulSet's secondary IPv4 address assignment.
+Use a trusted network with unique addresses and an image providing arping
+with BusyBox-compatible -U semantics. The default is unchanged. A failed
+announcement is logged and does not block startup. Check the relay neighbor
+table before the first renewal; some networks filter unsolicited updates.
+
 ## Troubleshooting
 
 ### Pods stuck in `Init:0/1`
