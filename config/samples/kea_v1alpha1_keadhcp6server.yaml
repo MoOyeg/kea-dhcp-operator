@@ -13,6 +13,10 @@ spec:
   # --- Interface configuration ---
   # Use "net1" when attaching via a NetworkAttachmentDefinition (NAD).
   interfaces-config:
+    # Retry binding while IPv6 duplicate address detection completes on net1.
+    service-sockets-require-all: true
+    service-sockets-max-retries: 15
+    service-sockets-retry-wait-time: 1000
     interfaces:
       - net1
 
