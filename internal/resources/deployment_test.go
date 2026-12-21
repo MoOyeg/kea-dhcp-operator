@@ -234,3 +234,42 @@ func TestDeploymentNADScriptWithConfigSecretReachesKea(t *testing.T) {
 		t.Fatalf("script did not reach the Kea exec (err %v):\n%s\n--- script ---\n%s", err, out, script)
 	}
 }
+
+func TestUDP6ListenerCheck(t *testing.T) {
+	for _, tc := range []struct {
+		component           string
+		host, enabled, want bool
+	}{
+		{ComponentDhcp6, false, true, true},
+		{ComponentDhcp6, true, true, false},
+		{ComponentDhcp6, false, false, false},
+		{ComponentDhcp4, false, true, false},
+	} {
+		p := DeploymentParams{Component: tc.component, HostNetwork: tc.host}
+		if tc.enabled {
+			p.PodAnnotations = map[string]string{checkUDP6Annotation: "true"}
+		}
+		c := BuildDeployment(p).Spec.Template.Spec.Containers[0]
+		if strings.HasSuffix(c.ReadinessProbe.Exec.Command[2], udp6ListenerCheck) != tc.want {
+			t.Errorf("unexpected readiness check for %+v", tc)
+		}
+		for _, probe := range []*corev1.Probe{c.StartupProbe, c.LivenessProbe} {
+			if strings.Contains(strings.Join(probe.Exec.Command, " "), "/proc/net/udp6") {
+				t.Error("listener check must not trigger restarts")
+			}
+		}
+	}
+	script := strings.ReplaceAll(udp6ListenerCheck, "/proc/net/udp6", "/dev/stdin")
+	for input, want := range map[string]bool{
+		"":                          false,
+		"1: 0000:0222 0000:0000 07": false,
+		"1: 0000:0223 0000:0000 01": false,
+		"sl local_address remote_address st\n1: 0000:0223 0000:0000 07": true,
+	} {
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Stdin = strings.NewReader(input + "\n")
+		if err := cmd.Run(); (err == nil) != want {
+			t.Errorf("input %q: expected ready=%t, got %v", input, want, err)
+		}
+	}
+}
