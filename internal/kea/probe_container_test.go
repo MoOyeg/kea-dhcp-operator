@@ -30,6 +30,15 @@ import (
 	"github.com/openshift/ocp-kea-dhcp/internal/resources"
 )
 
+// Podman may start Kea before IPv6 duplicate address detection completes.
+func probeIPv6Interfaces(iface string) keav1alpha1.InterfacesConfig {
+	retries, delay, requireAll := int32(15), int32(1000), true
+	return keav1alpha1.InterfacesConfig{
+		Interfaces: []string{iface}, ServiceSocketsRequireAll: &requireAll,
+		ServiceSocketsMaxRetries: &retries, ServiceSocketsRetryWaitTime: &delay,
+	}
+}
+
 // TestProbesAgainstKea runs the probe commands and the operator's status
 // command in the shipped Kea images, against the configuration the operator
 // renders: the probe socket is there, the readiness script matches Kea's
@@ -171,13 +180,4 @@ func quoteAll(args []string) []string {
 		out[i] = "'" + a + "'"
 	}
 	return out
-}
-
-// Podman may start Kea before IPv6 duplicate address detection completes.
-func probeIPv6Interfaces(iface string) keav1alpha1.InterfacesConfig {
-	retries, delay, requireAll := int32(15), int32(1000), true
-	return keav1alpha1.InterfacesConfig{
-		Interfaces: []string{iface}, ServiceSocketsRequireAll: &requireAll,
-		ServiceSocketsMaxRetries: &retries, ServiceSocketsRetryWaitTime: &delay,
-	}
 }
