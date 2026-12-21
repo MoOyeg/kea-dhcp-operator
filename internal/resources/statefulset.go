@@ -411,6 +411,11 @@ ip_last=$((d + ordinal + 2)); `+
 		// but always set the HA pod anti-affinity.
 		haAntiAffinity.NodeAffinity = p.Affinity.NodeAffinity
 		haAntiAffinity.PodAffinity = p.Affinity.PodAffinity
+		if user := p.Affinity.PodAntiAffinity; user != nil {
+			anti := haAntiAffinity.PodAntiAffinity
+			anti.RequiredDuringSchedulingIgnoredDuringExecution = user.RequiredDuringSchedulingIgnoredDuringExecution
+			anti.PreferredDuringSchedulingIgnoredDuringExecution = append(anti.PreferredDuringSchedulingIgnoredDuringExecution, user.PreferredDuringSchedulingIgnoredDuringExecution...)
+		}
 	}
 	p.Affinity = haAntiAffinity
 
