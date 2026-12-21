@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"strings"
 	"testing"
 
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
@@ -197,4 +198,15 @@ func TestFillPeerURLs(t *testing.T) {
 			t.Errorf("peer 0 URL = %q, want %q", ha.Peers[0].URL, expected)
 		}
 	})
+}
+
+func TestFillPeerURLsTLS(t *testing.T) {
+	const explicit = "https://peer:8100/"
+	ha := &keav1alpha1.HAConfig{TLS: &keav1alpha1.TLSConfig{}, Peers: []keav1alpha1.HAPeer{
+		{}, {URL: explicit},
+	}}
+	fillPeerURLs(ha, "default", "example", "dhcp4", 8100)
+	if !strings.HasPrefix(ha.Peers[0].URL, "https://") || ha.Peers[1].URL != explicit {
+		t.Fatalf("unexpected peer URLs: %+v", ha.Peers)
+	}
 }

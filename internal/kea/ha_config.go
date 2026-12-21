@@ -29,6 +29,7 @@ import (
 // the port Kea uses for an HTTP control socket without socket-port.
 const DefaultHAListenerPort int32 = 8000
 
+const httpsScheme = "https"
 const socketTypeUnix = "unix"
 
 // HAListenerPort returns the HA listener's port: the port the operator puts
@@ -66,6 +67,17 @@ func HAListenerPort(ha *keav1alpha1.HAConfig, cs *keav1alpha1.ControlSocket) (in
 func checkHAListeners(ha *keav1alpha1.HAConfig, cs *keav1alpha1.ControlSocket, thisServer string) error {
 	if ha == nil {
 		return nil
+	}
+	if ha.TLS != nil {
+		if ha.TLS.SecretRef.Name == "" || (ha.TLS.CertRequired != nil && !*ha.TLS.CertRequired) {
+			return fmt.Errorf("HA mutual TLS requires secretRef.name and client certificates")
+		}
+		for _, peer := range ha.Peers {
+			u, err := url.Parse(peer.URL)
+			if err != nil || u.Scheme != httpsScheme || u.Hostname() == "" {
+				return fmt.Errorf("HA TLS requires an HTTPS URL for peer %q", peer.Name)
+			}
+		}
 	}
 	defaultPort, _ := HAListenerPort(ha, cs)
 	for _, peer := range ha.Peers {
@@ -107,7 +119,7 @@ func peerEndpoint(rawURL string, defaultPort int32) (string, int32, error) {
 		return "", 0, fmt.Errorf("invalid URL %q", rawURL)
 	}
 	if u.Port() == "" {
-		if u.Scheme == "https" {
+		if u.Scheme == httpsScheme {
 			return u.Hostname(), 443, nil
 		}
 		return u.Hostname(), 80, nil
@@ -166,6 +178,12 @@ func renderHAHooks(ha *keav1alpha1.HAConfig, serverNameOverride string, haListen
 	// Build the HA configuration map
 	haConfig := map[string]interface{}{
 		"this-server-name": serverName,
+	}
+	if ha.TLS != nil {
+		haConfig["trust-anchor"] = "/etc/kea/tls/ca.crt"
+		haConfig["cert-file"] = "/etc/kea/tls/tls.crt"
+		haConfig["key-file"] = "/etc/kea/tls/tls.key"
+		haConfig["require-client-certs"] = true
 	}
 	setIfNotEmpty(haConfig, "mode", ha.Mode)
 	setIfNotNil(haConfig, "heartbeat-delay", ha.HeartbeatDelay)
