@@ -68,3 +68,14 @@ func withKeaProbes(c *corev1.Container, component string) {
 	c.LivenessProbe = exec(health.LivenessCommand(port), livenessTimeoutSeconds, livenessPeriodSeconds, livenessFailureThreshold)
 	c.ReadinessProbe = exec(health.ReadinessCommand(component), readinessTimeoutSeconds, readinessPeriodSeconds, readinessFailureThreshold)
 }
+
+const checkUDP6Annotation = "kea.openshift.io/check-udp6-listener"
+
+// Linux reports UDP port 547 as 0223 and an unconnected socket as state 07.
+// Run only after the normal status-get checks, in a private network namespace.
+const udp6ListenerCheck = `
+while read -r slot local_addr remote_addr state rest; do
+  case "$local_addr/$state" in *:0223/07) exit 0;; esac
+done < /proc/net/udp6
+echo '` + health.ReasonSocketsNotReady + `: no UDP6 listener on port 547'
+exit 1`

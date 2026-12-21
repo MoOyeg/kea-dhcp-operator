@@ -277,6 +277,9 @@ ip_last=$((d + 2)); `+
 		SecurityContext: securityContext,
 	}
 	withKeaProbes(&container, p.Component)
+	if p.Component == ComponentDhcp6 && !p.HostNetwork && p.PodAnnotations[checkUDP6Annotation] == valueTrue {
+		container.ReadinessProbe.Exec.Command[2] += udp6ListenerCheck
+	}
 
 	containers := []corev1.Container{container}
 

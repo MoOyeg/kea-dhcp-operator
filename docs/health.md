@@ -50,6 +50,16 @@ A failing readiness probe prints its reason first, for example `DatabaseUnavaila
 
 A ready pod means Kea is up with its configuration loaded. It does not prove that clients can reach it: broadcasts may not reach the pod's network at all. Test lease allocation separately.
 
+### Optional DHCPv6 listener check
+
+For a DHCPv6 Deployment serving on UDP 547, set the pod annotation
+`kea.openshift.io/check-udp6-listener: "true"` under `spec.placement.podAnnotations`.
+After status-get succeeds, readiness also requires an unconnected UDP6 socket
+on port 547 in Linux `/proc/net/udp6`. Do not enable this if procfs is restricted
+or the server intentionally has no listener. The check skips host networking.
+It cannot establish socket ownership or verify every interface or relay path.
+Startup and liveness are unchanged.
+
 ## Instance status
 
 On every reconcile of a `KeaDhcp4Server` or `KeaDhcp6Server`, the operator runs `status-get` in each running Kea pod. It uses a fixed command (`wget`, no shell) through the Kubernetes exec API, and records the result in `status.instances`:
