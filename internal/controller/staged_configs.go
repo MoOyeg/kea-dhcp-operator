@@ -116,9 +116,12 @@ func (r *KeaDhcp4ServerReconciler) collectStaleHAConfigs(ctx context.Context, se
 		logger.Error(err, "listing ConfigMaps for configuration cleanup; will retry")
 		return
 	}
-	if err := r.List(ctx, secrets, client.InNamespace(server.Namespace), selector); err != nil {
-		logger.Error(err, "listing Secrets for configuration cleanup; will retry")
-		return
+	// Without list permission leave Secret revisions to owner garbage collection.
+	if !r.DisableSecretWatch {
+		if err := r.List(ctx, secrets, client.InNamespace(server.Namespace), selector); err != nil {
+			logger.Error(err, "listing Secrets for configuration cleanup; will retry")
+			return
+		}
 	}
 	var candidates []client.Object
 	for i := range cms.Items {

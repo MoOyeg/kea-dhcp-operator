@@ -68,6 +68,7 @@ func main() {
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
+	noSecretWatch := flag.Bool("disable-secret-watch", false, "Read Secrets directly; reconcile after rotation")
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -133,6 +134,11 @@ func main() {
 
 	// The KeaStorkServer controller watches stork-agent pods. Cache only the pods
 	// labelled with their Stork server, not every pod in the cluster.
+	var clientOptions client.Options
+	if *noSecretWatch {
+		clientOptions.Cache = &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}}}
+	}
+
 	storkAgentPods, err := labels.NewRequirement(resources.LabelStorkServer, selection.Exists, nil)
 	if err != nil {
 		setupLog.Error(err, "unable to build stork-agent pod selector")
@@ -144,6 +150,7 @@ func main() {
 			&corev1.Pod{}: {Label: labels.NewSelector().Add(*storkAgentPods)},
 		}},
 		Scheme:                 scheme,
+		Client:                 clientOptions,
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
@@ -203,41 +210,45 @@ func main() {
 	}
 
 	if err = (&controller.KeaDhcp4ServerReconciler{
-		Client:      mgr.GetClient(),
-		APIReader:   mgr.GetAPIReader(),
-		Scheme:      mgr.GetScheme(),
-		Recorder:    mgr.GetEventRecorderFor("keadhcp4server-controller"),
-		IsOpenShift: isOpenShift,
-		Exec:        podExec,
+		DisableSecretWatch: *noSecretWatch,
+		Client:             mgr.GetClient(),
+		APIReader:          mgr.GetAPIReader(),
+		Scheme:             mgr.GetScheme(),
+		Recorder:           mgr.GetEventRecorderFor("keadhcp4server-controller"),
+		IsOpenShift:        isOpenShift,
+		Exec:               podExec,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "KeaDhcp4Server")
 		os.Exit(1)
 	}
 	if err = (&controller.KeaDhcp6ServerReconciler{
-		Client:      mgr.GetClient(),
-		APIReader:   mgr.GetAPIReader(),
-		Scheme:      mgr.GetScheme(),
-		Recorder:    mgr.GetEventRecorderFor("keadhcp6server-controller"),
-		IsOpenShift: isOpenShift,
-		Exec:        podExec,
+		DisableSecretWatch: *noSecretWatch,
+		Client:             mgr.GetClient(),
+		APIReader:          mgr.GetAPIReader(),
+		Scheme:             mgr.GetScheme(),
+		Recorder:           mgr.GetEventRecorderFor("keadhcp6server-controller"),
+		IsOpenShift:        isOpenShift,
+		Exec:               podExec,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "KeaDhcp6Server")
 		os.Exit(1)
 	}
 	if err = (&controller.KeaControlAgentReconciler{
-		Client:      mgr.GetClient(),
-		Scheme:      mgr.GetScheme(),
-		Recorder:    mgr.GetEventRecorderFor("keacontrolagent-controller"),
-		IsOpenShift: isOpenShift,
+		DisableSecretWatch: *noSecretWatch,
+		Client:             mgr.GetClient(),
+		Scheme:             mgr.GetScheme(),
+		Recorder:           mgr.GetEventRecorderFor("keacontrolagent-controller"),
+		IsOpenShift:        isOpenShift,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "KeaControlAgent")
 		os.Exit(1)
 	}
 	if err = (&controller.KeaDhcpDdnsReconciler{
-		Client:      mgr.GetClient(),
-		Scheme:      mgr.GetScheme(),
-		Recorder:    mgr.GetEventRecorderFor("keadhcpddns-controller"),
-		IsOpenShift: isOpenShift,
+		DisableSecretWatch: *noSecretWatch,
+		Client:             mgr.GetClient(),
+		Scheme:             mgr.GetScheme(),
+		Recorder:           mgr.GetEventRecorderFor("keadhcpddns-controller"),
+		IsOpenShift:        isOpenShift,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "KeaDhcpDdns")
 		os.Exit(1)
@@ -252,10 +263,11 @@ func main() {
 		os.Exit(1)
 	}
 	if err = (&controller.KeaStorkServerReconciler{
-		Client:      mgr.GetClient(),
-		Scheme:      mgr.GetScheme(),
-		Recorder:    mgr.GetEventRecorderFor("keastorkserver-controller"),
-		IsOpenShift: isOpenShift,
+		DisableSecretWatch: *noSecretWatch,
+		Client:             mgr.GetClient(),
+		Scheme:             mgr.GetScheme(),
+		Recorder:           mgr.GetEventRecorderFor("keastorkserver-controller"),
+		IsOpenShift:        isOpenShift,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "KeaStorkServer")
 		os.Exit(1)

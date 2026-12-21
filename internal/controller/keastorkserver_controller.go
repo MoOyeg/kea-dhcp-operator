@@ -40,6 +40,7 @@ import (
 
 // KeaStorkServerReconciler reconciles a KeaStorkServer object.
 type KeaStorkServerReconciler struct {
+	DisableSecretWatch bool
 	client.Client
 	Scheme      *runtime.Scheme
 	IsOpenShift bool
@@ -458,14 +459,16 @@ func nestedField(obj map[string]interface{}, fields ...string) (interface{}, boo
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *KeaStorkServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&keav1alpha1.KeaStorkServer{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&corev1.ServiceAccount{}).
-		Owns(&corev1.Secret{}).
 		// Agent pods coming and going changes which machines need a refresh
 		// or removal. Only labelled pods are cached (see cmd/main.go).
-		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(storkServersForAgentPod)).
-		Complete(r)
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(storkServersForAgentPod))
+	if !r.DisableSecretWatch {
+		b = b.Owns(&corev1.Secret{})
+	}
+	return b.Complete(r)
 }

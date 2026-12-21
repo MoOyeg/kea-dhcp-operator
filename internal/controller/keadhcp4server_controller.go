@@ -45,6 +45,7 @@ import (
 
 // KeaDhcp4ServerReconciler reconciles a KeaDhcp4Server object.
 type KeaDhcp4ServerReconciler struct {
+	DisableSecretWatch bool
 	client.Client
 	// APIReader reads without the manager's cache, which only holds Stork
 	// agent pods. Nil falls back to the client.
@@ -812,7 +813,7 @@ func nadSubnet(server *keav1alpha1.KeaDhcp4Server) string {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *KeaDhcp4ServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		// Not on status-only updates: the status carries the time of each
 		// collection, and every write would otherwise collect again at once.
 		For(&keav1alpha1.KeaDhcp4Server{}, builder.WithPredicates(specOrMetadataChanged())).
@@ -823,9 +824,11 @@ func (r *KeaDhcp4ServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ServiceAccount{}).
 		Owns(&monitoringv1.PodMonitor{}).
 		Watches(&keav1alpha1.KeaStorkServer{}, handler.EnqueueRequestsFromMapFunc(
-			enqueueStorkDependents(listStorkEnabledDhcp4, mgr.GetClient()))).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(dhcp4SecretMapFunc(mgr.GetClient()))).
-		Complete(r)
+			enqueueStorkDependents(listStorkEnabledDhcp4, mgr.GetClient())))
+	if !r.DisableSecretWatch {
+		b = b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(dhcp4SecretMapFunc(mgr.GetClient())))
+	}
+	return b.Complete(r)
 }
 
 // computeNADAddresses derives per-pod NAD IP addresses from a subnet CIDR and
