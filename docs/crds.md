@@ -700,3 +700,18 @@ kubectl exec <client-pod> -- udhcpc -i net1 -n -q -t 5
 ```
 
 Both pods should transition through `WAITING → SYNCING → READY → LOAD-BALANCING` (or `HOT-STANDBY`). Heartbeat messages in the logs confirm ongoing peer communication.
+
+## Optional direct Secret reads
+
+By default, controllers watch Secrets for rotations and ownership changes.
+For installations without Secret list/watch access, pass `--disable-secret-watch`
+and separately remove list/watch grants from the manager's actual bindings.
+The flag alone does not revoke RBAC privileges or scope non-Secret watches.
+Database credentials and generated configuration Secrets still require direct
+access. Review named grants after changes to revision-specific names.
+
+Secret changes no longer enqueue owners. After rotating a credential, trigger
+reconciliation explicitly (for example, change an annotation on the server)
+and verify the rollout. Existing restart protections still apply. Old HA
+Secret revisions are not enumerated for cleanup in this mode. Review them
+manually or let Kubernetes collect owned objects when deleting their owner.

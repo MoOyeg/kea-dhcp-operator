@@ -38,6 +38,7 @@ import (
 
 // KeaControlAgentReconciler reconciles a KeaControlAgent object.
 type KeaControlAgentReconciler struct {
+	DisableSecretWatch bool
 	client.Client
 	Scheme      *runtime.Scheme
 	Recorder    record.EventRecorder
@@ -263,16 +264,18 @@ func (r *KeaControlAgentReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *KeaControlAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&keav1alpha1.KeaControlAgent{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.Service{}).
-		Owns(&corev1.ServiceAccount{}).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(anyOf(
+		Owns(&corev1.ServiceAccount{})
+	if !r.DisableSecretWatch {
+		b = b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(anyOf(
 			enqueueReferencingCRs(mgr.GetClient(), listCtrlAgentSecretRefs),
-			enqueueControllingCR("KeaControlAgent")))).
-		Complete(r)
+			enqueueControllingCR("KeaControlAgent"))))
+	}
+	return b.Complete(r)
 }
 
 const (
