@@ -23,7 +23,7 @@ The order above is the dependency order, not the shipping order. Several steps c
 
 ## Step 0 Establish a reproducible baseline
 
-1. Use the Go toolchain declared in [go.mod](../go.mod) and [Dockerfile](../Dockerfile). The baseline requires Go 1.26.0 or later and selects toolchain 1.26.11. Do not lower the module requirement merely to accommodate an older workstation.
+1. Use the Go toolchain declared in [go.mod](../go.mod) and [Dockerfile](../Dockerfile). The baseline requires Go 1.26.0 or later and selects toolchain 1.26.12. Do not lower the module requirement merely to accommodate an older workstation.
 2. Record the commit, tool versions, Kea image digests, Kubernetes version, architecture, and command exit codes with the test results. The current default Kea image tag is 3.0.2; exercise the actual shipped images.
 3. Run the renderer/resource tests, controller suite, lint, and the opt-in parser checks shown in the validation section. Record any prerequisite failures separately from test failures.
 4. Preserve the DDNS regression cases added through `7cd5953`: explicit empty overrides, zero TTL percentage, mutual exclusion of fixed and calculated TTL settings, all supported scopes, and DHCPv6 extras.
