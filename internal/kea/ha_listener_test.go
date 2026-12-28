@@ -411,3 +411,35 @@ func TestHAPeersWithHTTPControlSocketsInKea(t *testing.T) {
 		})
 	}
 }
+
+func TestHATLS(t *testing.T) {
+	ha := &keav1alpha1.HAConfig{TLS: &keav1alpha1.TLSConfig{}, Peers: []keav1alpha1.HAPeer{
+		{Name: testServerName1, URL: "https://a:8000/"},
+	}}
+	check := func(valid bool) {
+		t.Helper()
+		if err := checkHAListeners(ha, nil, testServerName1); (err == nil) != valid {
+			t.Fatalf("expected valid=%t, got %v", valid, err)
+		}
+	}
+	check(false)
+	ha.TLS.SecretRef.Name = "peer-cert"
+	check(true)
+	params := renderHAHooks(ha, testServerName1, 8000)[1]["parameters"].(map[string]interface{})
+	got := params["high-availability"].([]map[string]interface{})[0]
+	for key, want := range map[string]interface{}{
+		"trust-anchor":         resources.TLSMountPath + "/ca.crt",
+		"cert-file":            resources.TLSMountPath + "/tls.crt",
+		"key-file":             resources.TLSMountPath + "/tls.key",
+		"require-client-certs": true,
+	} {
+		if got[key] != want {
+			t.Errorf("%s: got %v, want %v", key, got[key], want)
+		}
+	}
+	ha.TLS.CertRequired = new(bool)
+	check(false)
+	ha.TLS.CertRequired = nil
+	ha.Peers[0].URL = "http://a:8000/"
+	check(false)
+}
