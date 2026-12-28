@@ -68,6 +68,10 @@ func (r *KeaDhcpDdnsReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
+	if !ddns.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
 	logger.Info("reconciling KeaDhcpDdns", "name", ddns.Name)
 
 	// 2. Build env var references for TSIG secrets.

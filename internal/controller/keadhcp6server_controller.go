@@ -79,6 +79,10 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 
+	if !server.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
 	logger.Info("reconciling KeaDhcp6Server", "name", server.Name)
 
 	// 2. Auto-fill empty HA peer URLs from the StatefulSet naming convention.

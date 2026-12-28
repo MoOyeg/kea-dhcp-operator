@@ -69,6 +69,10 @@ func (r *KeaServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
+	if !server.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
 	logger.Info("reconciling KeaServer", "name", server.Name)
 
 	// 2. Reconcile each component child CR.
