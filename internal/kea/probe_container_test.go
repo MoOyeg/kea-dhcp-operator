@@ -30,6 +30,15 @@ import (
 	"github.com/openshift/ocp-kea-dhcp/internal/resources"
 )
 
+// Podman may start Kea before IPv6 duplicate address detection completes.
+func probeIPv6Interfaces(iface string) keav1alpha1.InterfacesConfig {
+	retries, delay, requireAll := int32(15), int32(1000), true
+	return keav1alpha1.InterfacesConfig{
+		Interfaces: []string{iface}, ServiceSocketsRequireAll: &requireAll,
+		ServiceSocketsMaxRetries: &retries, ServiceSocketsRetryWaitTime: &delay,
+	}
+}
+
 // TestProbesAgainstKea runs the probe commands and the operator's status
 // command in the shipped Kea images, against the configuration the operator
 // renders: the probe socket is there, the readiness script matches Kea's
@@ -46,7 +55,7 @@ func TestProbesAgainstKea(t *testing.T) {
 		resources.ComponentDhcp4: NewDhcp4ConfigRenderer(&keav1alpha1.KeaDhcp4ServerSpec{InterfacesConfig: udp,
 			Subnet4: []keav1alpha1.Subnet4{{ID: 1, Subnet: "10.88.0.0/16"}}}).RenderJSON,
 		resources.ComponentDhcp6: NewDhcp6ConfigRenderer(&keav1alpha1.KeaDhcp6ServerSpec{
-			InterfacesConfig: keav1alpha1.InterfacesConfig{Interfaces: []string{"*"}}}).RenderJSON,
+			InterfacesConfig: probeIPv6Interfaces("*")}).RenderJSON,
 		resources.ComponentDdns: NewDdnsConfigRenderer(&keav1alpha1.KeaDhcpDdnsSpec{IPAddress: "127.0.0.1"}).RenderJSON,
 	}
 
@@ -92,8 +101,15 @@ func TestProbesAgainstKea(t *testing.T) {
 				}
 				time.Sleep(300 * time.Millisecond)
 			}
-			if out, err := run(health.ReadinessCommand(component)); err != nil {
-				t.Fatalf("readiness probe failed on a healthy server: %v\n%s", err, out)
+			for {
+				out, err := run(health.ReadinessCommand(component))
+				if err == nil {
+					break
+				}
+				if component != resources.ComponentDhcp6 || time.Now().After(deadline) {
+					t.Fatalf("readiness probe failed: %v\n%s", err, out)
+				}
+				time.Sleep(300 * time.Millisecond)
 			}
 			assess := func() health.Assessment {
 				t.Helper()
