@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"os"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/selection"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -63,7 +65,19 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
+func scopeCache(opts *cache.Options, namespace string) error {
+	if problems := validation.IsDNS1123Label(namespace); len(problems) != 0 {
+		return fmt.Errorf("invalid watch namespace %q: %v", namespace, problems)
+	}
+	opts.DefaultNamespaces = map[string]cache.Config{namespace: {}}
+	return nil
+}
+
 func main() {
+	var cacheOptions cache.Options
+	flag.Func("watch-namespace", "Watch only this existing namespace; skip bootstrap", func(ns string) error {
+		return scopeCache(&cacheOptions, ns)
+	})
 	var metricsAddr string
 	var enableLeaderElection bool
 	var probeAddr string
@@ -139,10 +153,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	cacheOptions.ByObject = map[client.Object]cache.ByObject{
+		&corev1.Pod{}: {Label: labels.NewSelector().Add(*storkAgentPods)},
+	}
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
-			&corev1.Pod{}: {Label: labels.NewSelector().Add(*storkAgentPods)},
-		}},
+		Cache:                  cacheOptions,
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
@@ -170,29 +185,35 @@ func main() {
 	detector := platform.NewDetector(ctrl.GetConfigOrDie())
 	isOpenShift := detector.IsOpenShift()
 
-	directClient, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
-	if err != nil {
-		setupLog.Error(err, "unable to create direct client for setup")
-		os.Exit(1)
-	}
-
-	ctx := context.Background()
-	if err := controller.EnsureDefaultNamespace(ctx, directClient); err != nil {
-		setupLog.Error(err, "unable to create default namespace")
-		os.Exit(1)
-	}
-	setupLog.Info("ensured default namespace", "namespace", controller.DefaultNamespace)
-
-	if isOpenShift {
-		if err := controller.EnsureSCC(ctx, directClient); err != nil {
-			setupLog.Error(err, "unable to ensure SCC")
+	if cacheOptions.DefaultNamespaces == nil {
+		directClient, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+		if err != nil {
+			setupLog.Error(err, "unable to create direct client for setup")
 			os.Exit(1)
 		}
-		if err := controller.EnsureSCCClusterRole(ctx, directClient); err != nil {
-			setupLog.Error(err, "unable to ensure SCC ClusterRole")
+
+		ctx := context.Background()
+		if err := controller.EnsureDefaultNamespace(ctx, directClient); err != nil {
+			setupLog.Error(err, "unable to create default namespace")
 			os.Exit(1)
 		}
-		setupLog.Info("ensured kea-dhcp SCC and ClusterRole")
+		setupLog.Info("ensured default namespace", "namespace", controller.DefaultNamespace)
+
+		if isOpenShift {
+			if err := controller.EnsureSCC(ctx, directClient); err != nil {
+				setupLog.Error(err, "unable to ensure SCC")
+				os.Exit(1)
+			}
+			if err := controller.EnsureSCCClusterRole(ctx, directClient); err != nil {
+				setupLog.Error(err, "unable to ensure SCC ClusterRole")
+				os.Exit(1)
+			}
+			setupLog.Info("ensured kea-dhcp SCC and ClusterRole")
+		}
+	} else {
+		for ns := range cacheOptions.DefaultNamespaces {
+			setupLog.Info("watching a single namespace", "namespace", ns)
+		}
 	}
 
 	// Collects the Kea pods' status-get for the DHCP servers' status.
