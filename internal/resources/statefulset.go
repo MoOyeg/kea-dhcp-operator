@@ -27,6 +27,7 @@ import (
 )
 
 const (
+	AnnounceNADAddress = "kea.openshift.io/announce-nad-address"
 	// ActiveConfigVolumeName is the emptyDir volume where the init container
 	// places the selected per-ordinal configuration file.
 	ActiveConfigVolumeName = "kea-active-config"
@@ -316,6 +317,13 @@ fi`, configHostname, stsName, configHostname, configDst, configHostname,
 	mainCmd := []string{p.Command, "-c", ConfigMountPath + "/" + p.ConfigFileName}
 	if p.NADInterface != "" && p.NADSubnet != "" &&
 		ValidateNADShellInputs(p.NADInterface, p.NADSubnet, p.Command) == nil {
+		// A replacement pod retains its IPv4 address but gets a new MAC.
+		announce := func(address string) string {
+			if p.Component != ComponentDhcp4 || p.PodAnnotations[AnnounceNADAddress] != "true" {
+				return "|| true"
+			}
+			return `&& arping -q -U -c 1 -w 1 -I ` + p.NADInterface + ` "` + address + `" || echo 'NAD address announcement failed' >&2`
+		}
 		if len(p.PeerAddresses) > 0 {
 			// Use static peer addresses specified in the CR.
 			// Build a case statement mapping ordinal to address.
@@ -334,10 +342,10 @@ fi`, configHostname, stsName, configHostname, configDst, configHostname,
 $base
 EOF
 ip_last=$((d + ordinal + 2)); ip_addr="${a}.${b}.${c}.${ip_last}/${prefix}" ;; esac; `+
-					`ip addr add $ip_addr dev %s 2>/dev/null || true; `+
+					`ip addr add $ip_addr dev %s 2>/dev/null %s; `+
 					`echo "Assigned $ip_addr to %s"; `+
 					`exec %s -c %s/%s`,
-				p.NADSubnet, p.NADInterface, p.NADInterface,
+				p.NADSubnet, p.NADInterface, announce("${ip_addr%%/*}"), p.NADInterface,
 				p.Command, ConfigMountPath, p.ConfigFileName,
 			)
 			mainCmd = []string{"sh", "-c", caseScript}
@@ -351,10 +359,10 @@ ip_last=$((d + ordinal + 2)); ip_addr="${a}.${b}.${c}.${ip_last}/${prefix}" ;; e
 $base
 EOF
 ip_last=$((d + ordinal + 2)); `+
-					`ip addr add ${a}.${b}.${c}.${ip_last}/${prefix} dev %s 2>/dev/null || true; `+
+					`ip addr add ${a}.${b}.${c}.${ip_last}/${prefix} dev %s 2>/dev/null %s; `+
 					`echo "Assigned ${a}.${b}.${c}.${ip_last}/${prefix} to %s"; `+
 					`exec %s -c %s/%s`,
-				p.NADSubnet, p.NADSubnet, p.NADInterface, p.NADInterface,
+				p.NADSubnet, p.NADSubnet, p.NADInterface, announce("${a}.${b}.${c}.${ip_last}"), p.NADInterface,
 				p.Command, ConfigMountPath, p.ConfigFileName,
 			)}
 		}
