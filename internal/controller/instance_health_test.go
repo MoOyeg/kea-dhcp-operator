@@ -88,10 +88,15 @@ func (f *fakeExec) Exec(_ context.Context, namespace, pod, container string, com
 	return r.out, r.err
 }
 
+// testSTSRevision is the update revision of testStatefulSet, which keaPod
+// gives every pod of a StatefulSet.
+const testSTSRevision = "hs-dhcp4-rev2"
+
 func testStatefulSet() *appsv1.StatefulSet {
 	return &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
 		Name: resources.StatefulSetName(testHCR, testHComp), Namespace: testNamespaceDefault, UID: "uid-sts",
-		Annotations: map[string]string{resources.TemplateRevisionAnnotation: resources.TemplateRevision}}}
+		Annotations: map[string]string{resources.TemplateRevisionAnnotation: resources.TemplateRevision}},
+		Status: appsv1.StatefulSetStatus{UpdateRevision: testSTSRevision, CurrentRevision: testSTSRevision}}
 }
 
 func keaPod(name string, controller metav1.Object, kind string, running bool) *corev1.Pod {
@@ -99,15 +104,23 @@ func keaPod(name string, controller metav1.Object, kind string, running bool) *c
 		Labels: resources.CommonLabels(testHCR, testHComp)}}
 	if controller != nil {
 		t := true
-		p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: kind, Name: controller.GetName(),
+		p.OwnerReferences = []metav1.OwnerReference{{APIVersion: testAppsV1, Kind: kind, Name: controller.GetName(),
 			UID: controller.GetUID(), Controller: &t}}
 	}
-	cs := corev1.ContainerStatus{Name: testHComp, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}
+	if kind == kindStatefulSet {
+		p.Labels[appsv1.ControllerRevisionHashLabelKey] = testSTSRevision
+	}
+	cs := corev1.ContainerStatus{Name: testHComp, Ready: running, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}
 	if !running {
-		cs.State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+		cs.State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: testCrashLoop}}
 		cs.RestartCount = 7
 	}
-	p.Status = corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{cs}}
+	ready := corev1.ConditionFalse
+	if running {
+		ready = corev1.ConditionTrue
+	}
+	p.Status = corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{cs},
+		Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: ready}}}
 	return p
 }
 
@@ -126,7 +139,7 @@ type reported struct {
 
 func report(c instanceCollector, workload client.Object, ha bool, ready, desired int32) reported {
 	var r reported
-	r.recheck = reportInstances(context.Background(), c, workload, testHCR, testHComp, ha, ready, desired, &r.conds, &r.instances)
+	r.recheck = reportInstances(context.Background(), c, workload, testHCR, testHComp, ha, 1, ready, desired, &r.conds, &r.instances)
 	return r
 }
 
@@ -311,7 +324,7 @@ func TestStatusCollectedOnlyFromOwnedPods(t *testing.T) {
 	t1 := true
 	rs := func(name string, owner types.UID) *appsv1.ReplicaSet {
 		return &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespaceDefault, UID: types.UID("uid-" + name),
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: kindDeployment, Name: "d", UID: owner, Controller: &t1}}}}
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: testAppsV1, Kind: kindDeployment, Name: "d", UID: owner, Controller: &t1}}}}
 	}
 	ownRS, foreignRS := rs("rs-own", deploy.UID), rs("rs-foreign", "uid-someone-else")
 	ex = &fakeExec{results: ok}
@@ -322,17 +335,22 @@ func TestStatusCollectedOnlyFromOwnedPods(t *testing.T) {
 	}
 }
 
-// Without an executor the status is what it was before instance status
-// existed.
+// Without an executor Ready is what it was before instance status existed.
+// ConfigurationApplied does not need the executor; the server is looked at
+// again because the rollout is not complete.
 func TestNoExecutorKeepsReplicaBasedReady(t *testing.T) {
 	sts := testStatefulSet()
-	r := report(collector(t, nil, sts), sts, true, 1, 2)
+	r := report(collector(t, nil, sts, keaPod("hs-dhcp4-0", sts, kindStatefulSet, true)), sts, true, 1, 2)
 	ready := r.cond(t, keav1alpha1.ConditionTypeReady)
 	if ready.Status != condFalse || ready.Reason != reasonReadyReplicasNotReached || ready.Message != "1/2 replicas ready" {
 		t.Errorf("Ready = %+v", ready)
 	}
-	if r.instances != nil || findCondition(r.conds, keav1alpha1.ConditionTypeHADegraded) != nil || r.recheck != 0 {
-		t.Errorf("without an executor: instances %+v, conditions %+v, recheck %v", r.instances, r.conds, r.recheck)
+	if r.instances != nil || findCondition(r.conds, keav1alpha1.ConditionTypeHADegraded) != nil {
+		t.Errorf("without an executor: instances %+v, conditions %+v", r.instances, r.conds)
+	}
+	if applied := r.cond(t, keav1alpha1.ConditionTypeConfigApplied); applied.Status != condFalse ||
+		applied.Reason != reasonRevisionProgressing || r.recheck != statusPollInterval {
+		t.Errorf("ConfigurationApplied = %+v, recheck %v; want False/%s, rechecked", applied, r.recheck, reasonRevisionProgressing)
 	}
 }
 

@@ -42,6 +42,11 @@ type templateHold struct {
 	generation string
 	// pending is the newer TemplateRevision held back; "" when none.
 	pending string
+	// unverified is the CR generation the held template cannot be confirmed
+	// to carry; "" when it is known to carry the current one.
+	unverified string
+	// clearUnverified removes an earlier unverified mark from the workload.
+	clearUnverified bool
 }
 
 // getWorkload returns the Deployment (or, for HA, StatefulSet) at key, or
@@ -83,13 +88,26 @@ func podTemplate(obj client.Object) *corev1.PodTemplateSpec {
 // generation). It is also applied when the user approves the restart, or
 // when leases survive restarts (database backend). Changes within the same
 // TemplateRevision, such as a Stork agent token, are never held.
-func decideTemplateHold(existing client.Object, owner metav1.Object, durable bool, hashes configHashes, credStamp string) templateHold {
+//
+// A workload from a release that did not record the generation it applied
+// (before v0.0.36) gives no way to detect a spec change made around the
+// upgrade. observed is the generation the CR status says was last reconciled:
+// when it is the current one, the earlier release rendered this generation
+// and only the operator's own template changes are held. Otherwise the held
+// template may also lack a user's change. The hold stays, because restarting
+// on a guess would discard leases, and the generation is marked unverified
+// until the template is applied.
+func decideTemplateHold(existing client.Object, owner metav1.Object, observed int64, durable bool, hashes configHashes, credStamp string) templateHold {
 	gen := strconv.FormatInt(owner.GetGeneration(), 10)
 	apply := templateHold{revision: resources.TemplateRevision, generation: gen}
-	if existing == nil || durable {
+	if existing == nil {
 		return apply
 	}
 	annotations := existing.GetAnnotations()
+	apply.clearUnverified = annotations[resources.UnverifiedGenerationAnnotation] != ""
+	if durable {
+		return apply
+	}
 	applied := annotations[resources.TemplateRevisionAnnotation]
 	if applied == "" {
 		applied = resources.LegacyTemplateRevision
@@ -107,7 +125,11 @@ func decideTemplateHold(existing client.Object, owner metav1.Object, durable boo
 	if configRoll || credRoll || specChanged || approved {
 		return apply
 	}
-	return templateHold{keep: tmpl.DeepCopy(), revision: applied, generation: gen, pending: resources.TemplateRevision}
+	hold := templateHold{keep: tmpl.DeepCopy(), revision: applied, generation: gen, pending: resources.TemplateRevision}
+	if annotations[resources.UnverifiedGenerationAnnotation] == gen || (appliedGen == "" && observed != owner.GetGeneration()) {
+		hold.unverified = gen
+	}
+	return hold
 }
 
 // configHashes are the hashes the configuration a CR describes can carry on
@@ -133,10 +155,14 @@ func applyTemplateHold(desired client.Object, h templateHold) {
 	if h.keep != nil {
 		*podTemplate(desired) = *h.keep
 	}
-	mergeOperatorAnnotations(desired, map[string]string{
+	owned := map[string]string{
 		resources.TemplateRevisionAnnotation:  h.revision,
 		resources.AppliedGenerationAnnotation: h.generation,
-	})
+	}
+	if h.unverified != "" || h.clearUnverified {
+		owned[resources.UnverifiedGenerationAnnotation] = h.unverified
+	}
+	mergeOperatorAnnotations(desired, owned)
 }
 
 // reportRestartPending sets or clears RestartPending.

@@ -216,7 +216,7 @@ A new revision only reaches Kea when the pods restart, and a restart discards wh
 |---------------|----------------------------------------------|
 | `lease-database` is MySQL or PostgreSQL | The pods roll once and read the new value. A standalone server restarts once. |
 | Control Agent, DDNS | The pods roll once; they keep no leases. |
-| Memfile leases (no `lease-database`, or `type: memfile`), standalone or HA | The pods are **not** restarted, because their lease files live in an `emptyDir` and a restart would let Kea hand out addresses that are still in use. The CR reports `CredentialsRolloutPending=True` naming the new revision. The pods keep the previous credentials until the next configuration change restarts them anyway, or until you approve that revision. |
+| Memfile leases (no `lease-database`, or `type: memfile`), standalone or HA | The pods are **not** restarted, because their lease files live in an `emptyDir` and a restart would let Kea hand out addresses that are still in use. The CR reports `CredentialsRolloutPending=True` naming the new revision. The pods keep the previous credentials until the next configuration change restarts them anyway, or until you approve that revision. Meanwhile `ConfigurationApplied` is `False` with the reason `CredentialsRolloutPending`, and `Ready` stays `True`. |
 
 To apply a held revision immediately and accept losing the memfile leases, copy the revision from the condition message:
 
@@ -236,6 +236,8 @@ kubectl annotate kd4 <name> -n <namespace> --overwrite kea.openshift.io/approve-
 ```
 
 Before approving, [preserve the leases](ha.md#preserving-memfile-leases) if they matter. Each workload records the template revision that rendered it in the `kea.openshift.io/template-revision` annotation on its Deployment or StatefulSet.
+
+A workload last written by v0.0.35 or earlier has no record of the spec generation its template came from. If its spec changed while no operator reconciled it, the operator keeps the hold and reports `ConfigurationApplied=Unknown`; see [Held restarts](health.md).
 
 **Template revision 5 (stale PID files).** Every Kea container now removes stale PID files from `/var/run/kea` before it starts Kea. Without that step, a container restarted inside the same pod (after a node reboot, an OOM kill, or any container restart) finds the previous Kea's PID file in the `emptyDir`, sees PID 1 "running", and exits with `DHCP4_ALREADY_RUNNING` on every start until the pod is deleted. On upgrade:
 

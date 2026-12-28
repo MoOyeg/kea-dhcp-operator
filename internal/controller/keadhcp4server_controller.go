@@ -187,7 +187,7 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	pp.podAnnotations = withCredentialsRevision(pp.podAnnotations, rollout.stamp)
 	pp.appliedCredentials = rollout.applied
 	pp.configFromSecret = credValues != nil
-	pp.templateHold = decideTemplateHold(existing, server, durable, hashes, rollout.stamp)
+	pp.templateHold = decideTemplateHold(existing, server, server.Status.ObservedGeneration, durable, hashes, rollout.stamp)
 	pp.existing = existing
 	reportRestartPending(&server.Status.Conditions, pp.templateHold)
 
@@ -214,7 +214,8 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 9. Update status.
-	recheck, err := r.updateDhcp4Status(ctx, server, component, configHash, readyReplicas, replicas, haEnabled)
+	recheck, err := r.updateDhcp4Status(ctx, server, component, configHash, readyReplicas, replicas, haEnabled,
+		heldChanges{credentials: rollout.pending, unverified: pp.templateHold.unverified != ""})
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -581,7 +582,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4StorkMonitoring(ctx context.Con
 // updateDhcp4Status updates the CR status (replicas, hash, conditions, phase,
 // instances) and returns how soon to collect the instances' status again.
 func (r *KeaDhcp4ServerReconciler) updateDhcp4Status(ctx context.Context, server *keav1alpha1.KeaDhcp4Server, component, configHash string,
-	readyReplicas int32, replicas *int32, haEnabled bool) (time.Duration, error) {
+	readyReplicas int32, replicas *int32, haEnabled bool, held heldChanges) (time.Duration, error) {
 	server.Status.ReadyReplicas = readyReplicas
 	server.Status.ConfigHash = configHash
 	server.Status.ConfigMapRef = resources.ConfigMapName(server.Name, component)
@@ -597,7 +598,8 @@ func (r *KeaDhcp4ServerReconciler) updateDhcp4Status(ctx context.Context, server
 		return 0, err
 	}
 	recheck := reportInstances(ctx, instanceCollector{reader: r.reader(), exec: r.Exec, now: time.Now}, workload,
-		server.Name, component, haEnabled, readyReplicas, *replicas, &server.Status.Conditions, &server.Status.Instances)
+		server.Name, component, haEnabled, server.Generation, readyReplicas, *replicas, &server.Status.Conditions, &server.Status.Instances)
+	reportHeldChanges(&server.Status.Conditions, server.Generation, held)
 	setPhaseAndProgress(&server.Status.Conditions, &server.Status.Phase)
 
 	if err := r.Status().Update(ctx, server); err != nil {
@@ -754,6 +756,7 @@ func (r *KeaDhcp4ServerReconciler) blockDhcp4ModeChange(ctx context.Context, ser
 		"The requested configuration renders and its referenced credentials exist; it has not been started")
 	setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeDegraded, "True", reason, msg)
 	setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeReady, "False", reason, "The requested topology is not applied")
+	markNotApplied(&server.Status.Conditions, server.Generation, reason, "The requested topology is not applied")
 	server.Status.Phase = keav1alpha1.PhaseError
 	if err := r.Status().Update(ctx, server); err != nil {
 		return ctrl.Result{}, fmt.Errorf("updating status: %w", err)
@@ -766,6 +769,8 @@ func (r *KeaDhcp4ServerReconciler) blockDhcp4ModeChange(ctx context.Context, ser
 // the reconcile before anything is written.
 func (r *KeaDhcp4ServerReconciler) failDhcp4Render(ctx context.Context, server *keav1alpha1.KeaDhcp4Server, err error) (ctrl.Result, error) {
 	changed := markConfigInvalid(&server.Status.Conditions, "RenderError", err.Error())
+	markNotApplied(&server.Status.Conditions, server.Generation, reasonConfigurationInvalid,
+		"The operator rejected the configuration; see the ConfigurationValid condition")
 	server.Status.Phase = keav1alpha1.PhaseError
 	if statusErr := r.Status().Update(ctx, server); statusErr != nil {
 		log.FromContext(ctx).Error(statusErr, "failed to update status after config render error")
@@ -782,6 +787,8 @@ func (r *KeaDhcp4ServerReconciler) failDhcp4Render(ctx context.Context, server *
 func (r *KeaDhcp4ServerReconciler) failDhcp4Apply(ctx context.Context, server *keav1alpha1.KeaDhcp4Server, err error) (ctrl.Result, error) {
 	setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeConfigValid, "True", "ConfigRendered", "Configuration rendered successfully")
 	setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeDegraded, "True", "ConfigApplyError", err.Error())
+	markNotApplied(&server.Status.Conditions, server.Generation, "ConfigApplyError",
+		"The configuration could not be written; see the Degraded condition")
 	if statusErr := r.Status().Update(ctx, server); statusErr != nil {
 		log.FromContext(ctx).Error(statusErr, "failed to update status after config apply error")
 	}

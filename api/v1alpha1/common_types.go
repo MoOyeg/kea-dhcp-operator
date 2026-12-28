@@ -725,6 +725,17 @@ const (
 	// operator could not collect the servers' status. It is independent of
 	// Ready: a server that lost its peer keeps serving.
 	ConditionTypeHADegraded = "HADegraded"
+
+	// ConditionTypeConfigApplied is reported by DHCPv4 and DHCPv6 servers:
+	// whether the pods run the latest revision of the workload, which
+	// carries the latest configuration. False with reason RevisionProgressing
+	// while it rolls out, False with reason RevisionFailed when its pods fail
+	// to start (the message quotes Kea's error), and True with reason
+	// RevisionApplied once every replica runs it and is ready. It is
+	// independent of Ready: pods of an earlier revision keep serving while
+	// the latest one rolls out or fails. Its observedGeneration is the
+	// generation of the resource it describes.
+	ConditionTypeConfigApplied = "ConfigurationApplied"
 )
 
 // Instance health values.
@@ -851,4 +862,8 @@ type ConditionStatus struct {
 	// Human-readable message.
 	// +optional
 	Message string `json:"message,omitempty"`
+	// The generation of the resource the condition describes. Only set on
+	// conditions that describe one generation, such as ConfigurationApplied.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }

@@ -356,6 +356,11 @@ func credentialsGate(ctx context.Context, c client.Client, rec record.EventRecor
 		return "", true, err
 	}
 	markCredentialsUnavailable(conditions, phase, err)
+	// Only on servers that report ConfigurationApplied, so that a stale
+	// RevisionApplied does not describe a generation that was not rolled out.
+	if findCondition(*conditions, keav1alpha1.ConditionTypeConfigApplied) != nil {
+		markNotApplied(conditions, obj.GetGeneration(), reasonCredentialsUnavailable, "A referenced credential is unavailable")
+	}
 	if statusErr := c.Status().Update(ctx, obj); statusErr != nil {
 		return "", true, fmt.Errorf("updating status: %w", statusErr)
 	}
