@@ -1,5 +1,27 @@
 # Kea Control Agent: deprecation and migration
 
+## Kea 3.2.1 daemon probes
+
+For DHCPv4, DHCPv6 and DDNS, use an explicit version tag. A tag followed
+by a digest is supported; a bare digest or floating tag does not identify
+the Kea version. The default images remain unchanged. Do not configure a
+Control Agent with Kea 3.2.
+
+For Kea tags 3.2 and later the operator uses an authenticated loopback
+socket. Remove any additional plain HTTP control socket before upgrading;
+it is rejected, not silently exposed. The credential is generated on each
+container start in /var/run/kea/probe.auth. Trust all containers sharing
+this directory as administrators. The probe requires BusyBox sh, nc,
+head and base64. No credential is embedded in the Pod spec.
+
+Only the official docker.cloudsmith.io/isc/docker 3.2.1 images get
+runAsGroup 101 to execute their mode 0754 daemon binaries. Custom images
+and mirrors must provide an executable daemon with the configured security
+context. Verify startup on a disposable instance before changing a live
+workload. These checks do not migrate leases or configure external access.
+
+## Legacy installations
+
 `KeaControlAgent` (and `KeaServer.spec.controlAgent`) is **deprecated**. ISC
 deprecated the Kea Control Agent (`kea-ctrl-agent`) in Kea 3.0 and removed it
 in Kea 3.2. Since Kea 3.0, each daemon (`kea-dhcp4`, `kea-dhcp6`,

@@ -153,7 +153,7 @@ func (r *Dhcp4ConfigRenderer) renderJSONInternal(serverNameOverride string) ([]b
 
 	// Render the control sockets. Unix sockets don't conflict with the HA
 	// http-dedicated-listener and are needed for stork-agent monitoring.
-	if err := renderControlSockets(dhcp4, s.ControlSocket, health.PortDhcp4, r.OmitProbeSocket); err != nil {
+	if err := renderControlSockets(dhcp4, s.ControlSocket, health.PortDhcp4, r.OmitProbeSocket, s.Container.Image); err != nil {
 		return nil, err
 	}
 
