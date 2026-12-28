@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
 	"github.com/openshift/ocp-kea-dhcp/internal/resources"
@@ -233,5 +234,25 @@ func TestLegacyHAConfigObjectsCleanup(t *testing.T) {
 	}
 	if !exists(t, c, &corev1.ConfigMap{}, foreign.Name) {
 		t.Error("a ConfigMap this CR does not control was removed")
+	}
+}
+
+func TestNoSecretListDuringHAReconcile(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		listed := false
+		funcs := interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.SecretList); ok {
+				listed = true
+			}
+			return c.List(ctx, list, opts...)
+		}}
+		r, _ := newDhcp4Reconciler(t, &funcs, haDhcp4Server(2))
+		r.DisableSecretWatch = disabled
+		if err := reconcileDhcp4(r); err != nil {
+			t.Fatal(err)
+		}
+		if listed == disabled {
+			t.Fatalf("DisableSecretWatch=%v, listed Secrets=%v", disabled, listed)
+		}
 	}
 }
