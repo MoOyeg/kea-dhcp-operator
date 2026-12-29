@@ -102,14 +102,11 @@ func (r *KeaControlAgentReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	// Resolve the referenced credential Secrets. Their revision goes on the
 	// pod template, so rotating one rolls the pods.
-	credRevision, done, err := credentialsGate(ctx, r.Client, r.Recorder, agent, &agent.Status.Conditions, &agent.Status.Phase, secretEnvVars)
+	creds, done, err := credentialsGate(ctx, r.Client, r.Recorder, agent, &agent.Status.Conditions, &agent.Status.Phase, secretEnvVars)
 	if done {
 		return ctrl.Result{}, err
 	}
-	credValues, err := credentialValuesIfAny(ctx, r.Client, agent.Namespace, secretEnvVars)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
+	credRevision, credValues := creds.revision, creds.values
 
 	configJSON, err := renderer.RenderJSON()
 	if err != nil {

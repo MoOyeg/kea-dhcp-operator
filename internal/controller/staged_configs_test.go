@@ -90,6 +90,7 @@ func TestStagedHARevisionsAndCleanup(t *testing.T) {
 	if rev1 == "" || prev != "" {
 		t.Fatalf("first revision %q previous %q", rev1, prev)
 	}
+	finishRollouts(t, c)
 	first := haConfigMapNames(t, c)
 	if err := reconcileDhcp4(r); err != nil {
 		t.Fatal(err)
@@ -137,6 +138,7 @@ func TestStagedHARevisionsKeptWhilePodsUseThem(t *testing.T) {
 		t.Fatal(err)
 	}
 	rev1, _ := stsRevisions(t, c)
+	finishRollouts(t, c)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: testDhcp4CR + "-dhcp4-0", Namespace: testNamespaceDefault,
 			Labels: resources.CommonLabels(testDhcp4CR, testComponent4)},
@@ -167,8 +169,8 @@ func TestStagedHARevisionsKeptWhilePodsUseThem(t *testing.T) {
 
 // Objects written in place by releases before staging (<cr>-<component>-<n>)
 // are kept while a held template still mounts them, and removed once the
-// workload moved on. Standalone objects and objects controlled by someone
-// else are never touched.
+// workload moved on. A fixed-name standalone object of this CR that nothing
+// mounts goes as well; objects controlled by someone else are never touched.
 func TestLegacyHAConfigObjectsCleanup(t *testing.T) {
 	ctx := context.Background()
 	server := haDhcp4Server(2)
@@ -218,7 +220,8 @@ func TestLegacyHAConfigObjectsCleanup(t *testing.T) {
 	}
 
 	// Approving the restart moves the workload to staged objects; the legacy
-	// ones go, the standalone and the foreign one stay.
+	// ones go, the foreign one stays.
+	finishRollouts(t, c)
 	updateDhcp4Spec(t, c, func(s *keav1alpha1.KeaDhcp4Server) {
 		s.Annotations = map[string]string{resources.ApproveRestartAnnotation: resources.TemplateRevision}
 	})
@@ -228,8 +231,8 @@ func TestLegacyHAConfigObjectsCleanup(t *testing.T) {
 	if exists(t, c, &corev1.ConfigMap{}, testDhcp4CR+"-dhcp4-0") || exists(t, c, &corev1.ConfigMap{}, testDhcp4CR+"-dhcp4-1") {
 		t.Error("legacy ConfigMaps were not removed after the workload moved on")
 	}
-	if !exists(t, c, &corev1.ConfigMap{}, standalone.Name) {
-		t.Error("the standalone ConfigMap was removed")
+	if exists(t, c, &corev1.ConfigMap{}, standalone.Name) {
+		t.Error("the unmounted fixed-name ConfigMap of this CR was not removed")
 	}
 	if !exists(t, c, &corev1.ConfigMap{}, foreign.Name) {
 		t.Error("a ConfigMap this CR does not control was removed")

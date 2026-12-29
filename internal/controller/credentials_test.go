@@ -74,7 +74,8 @@ func TestCredentialsRevision(t *testing.T) {
 	}
 	revision := func(envs []corev1.EnvVar) string {
 		t.Helper()
-		tok, err := credentialsRevision(ctx, c, testNamespaceDefault, envs)
+		snapshot, err := readCredentials(ctx, c, testNamespaceDefault, envs)
+		tok := snapshot.revision
 		if err != nil {
 			t.Fatalf("credentialsRevision: %v", err)
 		}
@@ -122,7 +123,7 @@ func TestCredentialsRevision(t *testing.T) {
 	if err := c.Delete(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := credentialsRevision(ctx, c, testNamespaceDefault, envs); !errors.Is(err, errCredentialsUnavailable) {
+	if _, err := readCredentials(ctx, c, testNamespaceDefault, envs); !errors.Is(err, errCredentialsUnavailable) {
 		t.Fatalf("missing Secret: err = %v, want errCredentialsUnavailable", err)
 	}
 	if err := c.Create(ctx, credSecret(testCredSecret, "uid-3", "rotated")); err != nil {
@@ -133,7 +134,7 @@ func TestCredentialsRevision(t *testing.T) {
 	}
 
 	missingKey := []corev1.EnvVar{secretEnv("X", testCredSecret, "no-such-key", false)}
-	if _, err := credentialsRevision(ctx, c, testNamespaceDefault, missingKey); !errors.Is(err, errCredentialsUnavailable) ||
+	if _, err := readCredentials(ctx, c, testNamespaceDefault, missingKey); !errors.Is(err, errCredentialsUnavailable) ||
 		!strings.Contains(err.Error(), `no key "no-such-key"`) {
 		t.Errorf("missing key: err = %v, want errCredentialsUnavailable naming the key", err)
 	}
@@ -149,7 +150,8 @@ func TestCredentialsRevisionTracksOptionalSecrets(t *testing.T) {
 	envs := []corev1.EnvVar{secretEnv("KEA_AUTH_PASSWORD_0", optName, testKeyPassword, true)}
 	revision := func(step string) string {
 		t.Helper()
-		tok, err := credentialsRevision(ctx, c, testNamespaceDefault, envs)
+		snapshot, err := readCredentials(ctx, c, testNamespaceDefault, envs)
+		tok := snapshot.revision
 		if err != nil {
 			t.Fatalf("%s: optional reference must never be an error: %v", step, err)
 		}
@@ -191,7 +193,7 @@ func TestCredentialsRevisionTracksOptionalSecrets(t *testing.T) {
 
 	// An optional Secret without the key is allowed too (the env var is unset).
 	missingKey := []corev1.EnvVar{secretEnv("X", optName, "no-such-key", true)}
-	if _, err := credentialsRevision(ctx, c, testNamespaceDefault, missingKey); err != nil {
+	if _, err := readCredentials(ctx, c, testNamespaceDefault, missingKey); err != nil {
 		t.Errorf("optional reference to a missing key: %v", err)
 	}
 }
@@ -275,13 +277,9 @@ func assertCredentialsDelivered(t *testing.T, c client.Client, crName, component
 			}
 		}
 	}
-	secretName := resources.ConfigSecretName(crName, component)
-	mounted := false
-	for _, v := range d.Spec.Template.Spec.Volumes {
-		mounted = mounted || (v.Name == resources.ConfigVolumeName && v.Secret != nil && v.Secret.SecretName == secretName)
-	}
-	if !mounted {
-		t.Errorf("the pods do not mount the configuration Secret %s", secretName)
+	secretName := mountedConfigSecret(t, c, crName, component)
+	if !strings.HasPrefix(secretName, resources.ConfigSecretName(crName, component)) {
+		t.Errorf("the pods mount %q, not the configuration Secret", secretName)
 	}
 
 	secret := &corev1.Secret{}
@@ -293,7 +291,7 @@ func assertCredentialsDelivered(t *testing.T, c client.Client, crName, component
 	}
 	rendered := string(secret.Data[resources.ConfigFileName(component)])
 	cm := &corev1.ConfigMap{}
-	if err := c.Get(ctx, types.NamespacedName{Name: resources.ConfigMapName(crName, component), Namespace: testNamespaceDefault}, cm); err != nil {
+	if err := c.Get(ctx, types.NamespacedName{Name: renderedConfigMap(d, crName, component), Namespace: testNamespaceDefault}, cm); err != nil {
 		t.Fatalf("ConfigMap: %v", err)
 	}
 	placeholders := cm.Data[resources.ConfigFileName(component)]

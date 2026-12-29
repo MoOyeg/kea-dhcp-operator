@@ -1450,7 +1450,12 @@ spec:
                 description: SHA-256 hash of the current rendered configuration.
                 type: string
               configMapRef:
-                description: Name of the ConfigMap holding the rendered Kea configuration.
+                description: |-
+                  Name of the ConfigMap holding the Kea configuration rendered from the
+                  current spec. A DHCPv4 server with high availability has one ConfigMap
+                  per pod and no ConfigMap of this name: the value is the prefix their
+                  names share, followed in each by the pod ordinal and the configuration
+                  revision (<configMapRef>-<ordinal>-<first 10 characters of configHash>).
                 type: string
               observedGeneration:
                 description: The generation last observed by the controller.
