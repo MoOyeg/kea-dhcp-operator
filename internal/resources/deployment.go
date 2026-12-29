@@ -124,17 +124,20 @@ func DefaultCommandForComponent(component string) string {
 // DeploymentParams holds all parameters needed to build a Kea component
 // Deployment.
 type DeploymentParams struct {
-	Namespace          string
-	CRName             string
-	Component          string
-	Command            string // e.g. kea-dhcp4, kea-dhcp6, kea-ctrl-agent, kea-dhcp-ddns
-	ConfigFileName     string
-	ConfigMapName      string
-	Image              string
-	ImagePullPolicy    corev1.PullPolicy
-	Replicas           *int32
-	Resources          corev1.ResourceRequirements
-	HostNetwork        bool
+	Namespace       string
+	CRName          string
+	Component       string
+	Command         string // e.g. kea-dhcp4, kea-dhcp6, kea-ctrl-agent, kea-dhcp-ddns
+	ConfigFileName  string
+	ConfigMapName   string
+	Image           string
+	ImagePullPolicy corev1.PullPolicy
+	Replicas        *int32
+	Resources       corev1.ResourceRequirements
+	HostNetwork     bool
+	// HighAvailability is set when the server's configuration has an HA
+	// relationship (a DHCPv6 server, whose partner is another resource).
+	HighAvailability   bool
 	NodeSelector       map[string]string
 	Tolerations        []corev1.Toleration
 	Affinity           *corev1.Affinity
@@ -284,7 +287,7 @@ ip_last=$((d + 2)); `+
 		VolumeMounts:    volumeMounts,
 		SecurityContext: securityContext,
 	}
-	withKeaProbes(&container, p.Component)
+	withKeaProbes(&container, p.Component, p.HighAvailability)
 
 	containers := []corev1.Container{container}
 

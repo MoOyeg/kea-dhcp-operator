@@ -33,7 +33,7 @@ All three probes are `exec` probes running BusyBox `wget` against the probe sock
 |---|---|---|
 | Startup | Kea answers `status-get` within 12 s | every 5 s, up to 5 minutes |
 | Liveness | Kea answers `status-get` within 12 s | every 15 s; restarts the container after about 1 minute without an answer |
-| Readiness | DHCPv4/DHCPv6: Kea answers, its DHCP sockets are open, and its service is not disabled by a lost database connection or a `dhcp-disable` command. DHCP-DDNS: Kea answers. | every 10 s, waiting 4 s for the answer; not ready after 3 failures |
+| Readiness | DHCPv4/DHCPv6: Kea answers, its DHCP sockets are open, and its service is not disabled by a lost database connection or a `dhcp-disable` command. A server with high availability must also have joined its partner; see below. DHCP-DDNS: Kea answers. | every 10 s, waiting 4 s for the answer; not ready after 3 failures |
 
 Liveness checks only the Kea process. Unopened DHCP sockets and a missing HA peer never restart the container. A lost database does not either, with one limit:
 
@@ -41,10 +41,21 @@ Liveness checks only the Kea process. Unopened DHCP sockets and a missing HA pee
 - **Liveness waits 12 s for that reason.** In that test (`connect-timeout` 5 s, `reconnect-wait-time` 3 s), a 190-second outage caused one liveness failure and no restart. Keep `lease-database.connect-timeout` and `hosts-database.connect-timeout` under 10 s: with a longer one, four liveness probes in a row can fall inside blocked attempts during a long outage, and the kubelet restarts a Kea that was only waiting. Longer settings were not tested.
 - **Readiness waits only 4 s.** During such an outage its reason alternates between `DatabaseUnavailable` and `KeaNotResponding`. The pod is not ready either way.
 
-Readiness does not depend on the HA peer:
+### Readiness of an HA server
 
-- **Standby and synchronizing servers are ready.** HA disables the service on a server that is waiting or synchronizing, and a hot standby serves no scope. Readiness counts all of these as ready.
-- **Peer Services publish unready pods.** The per-pod Services the HA peers reach each other through set `publishNotReadyAddresses: true`. A pod that is not ready, for example because its database is down, stays reachable by its partner, and two peers never wait on each other to become ready.
+A server with `highAvailability` is not ready while Kea is still joining the pair. Those are the HA states `waiting` (it does not know its partner's state yet), `syncing` (it is fetching the partner's leases) and `ready` (it has them and waits for the partner to notice). Kea serves no client in these states. The probe reports `HAJoining` and names the state.
+
+This is what makes a rolling update of an HA pair keep its memfile leases. The StatefulSet replaces the higher ordinal first and replaces the other peer only when the new pod is ready. A new pod starts with an empty lease file, so it must not count as ready before it has fetched the leases from the peer that still holds them. Before this rule a pod was ready as soon as Kea answered, a few seconds before its first heartbeat; the other peer was then replaced at once, and the two new peers synchronized from each other with nothing.
+
+Readiness still never waits for the peer to be up:
+
+- **A standby is ready.** A hot standby serves no scope and is ready.
+- **Losing the peer never makes a server unready.** A serving server stays in `load-balancing`, `communication-recovery` or `partner-down`, all of which are ready.
+- **A server that starts alone becomes ready.** Kea moves it from `waiting` to `partner-down` when it has heard nothing from its partner for `max-response-delay` (60 s by default), and it serves alone.
+- **A failing synchronization stops the rollout.** A new pod whose partner answers heartbeats but cannot hand over its leases stays in `syncing`, and so stays unready. The rolling update does not go on to the peer that holds the leases, and that peer keeps serving.
+- **Peer Services publish unready pods.** The per-pod Services the HA peers reach each other through set `publishNotReadyAddresses: true`, so a pod that is not ready stays reachable by its partner. Joining needs that.
+
+One case is not covered. If a new pod cannot reach a partner that is running, for the whole of `max-response-delay`, Kea takes the partner for dead and the new pod serves alone with an empty lease file. It is then ready, and the rolling update replaces the peer that held the leases. That happens when the two revisions of a rolling update cannot talk to each other, for example after a change of the HA listener port or its TLS settings, or when a NetworkPolicy blocks the peers. Before such a change, export the leases as described in [Preserving memfile leases](ha.md#preserving-memfile-leases).
 
 A failing readiness probe prints its reason first, for example `DatabaseUnavailable: DHCP service is disabled until the database connection is restored`. The kubelet records that line in the pod's `Unhealthy` event.
 
@@ -83,6 +94,8 @@ status:
 | `DatabaseUnavailable` | Kea disabled its service after losing a database connection. |
 | `DHCPSocketsNotReady` | Kea has not opened its DHCP sockets (the message includes Kea's errors). |
 | `ServiceDisabled` | The service was disabled with `dhcp-disable`. |
+| `HAJoining` | A server with high availability has started and has not finished joining its partner. The message names the HA state (`waiting`, `syncing` or `ready`). It persists when the synchronization with the partner keeps failing. |
+| `HAStateUnknown` | A server with high availability answered `status-get` without its HA state. |
 | `StatusCollectionDenied` | The operator may not exec into the pod. The health is `Unknown`. See [RBAC](#rbac). |
 | `StatusCollectionFailed` | The operator could not run the command in the pod, or could not read the response. The health is `Unknown`. |
 
@@ -90,7 +103,7 @@ status:
 
 ## Conditions
 
-**`Ready`** follows the ready replicas that the readiness probes decide. When some replicas are not ready, the reason names the most basic cause among the instances, in this order: `KeaNotRunning`, `KeaNotResponding`, `StatusGetFailed`, `DatabaseUnavailable`, `DHCPSocketsNotReady`, `ServiceDisabled`. The message lists the affected pods. When there is no specific cause, the reason is `DeploymentProgressing`, as before. An invalid configuration still sets `Ready=False` with the reason `ConfigurationInvalid`.
+**`Ready`** follows the ready replicas that the readiness probes decide. When some replicas are not ready, the reason names the most basic cause among the instances, in this order: `KeaNotRunning`, `KeaNotResponding`, `StatusGetFailed`, `DatabaseUnavailable`, `DHCPSocketsNotReady`, `ServiceDisabled`, `HAStateUnknown`, `HAJoining`. The message lists the affected pods. When there is no specific cause, the reason is `DeploymentProgressing`, as before. An invalid configuration still sets `Ready=False` with the reason `ConfigurationInvalid`.
 
 **`HADegraded`** (HA servers only) is independent of `Ready`. A server that has lost its peer keeps serving, so `Ready` can stay `True` while `HADegraded` is `True`.
 

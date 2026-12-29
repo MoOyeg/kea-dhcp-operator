@@ -18,6 +18,7 @@ package resources
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -39,6 +40,10 @@ func TestKeaContainersHaveProbes(t *testing.T) {
 			Component: comp, Command: DefaultCommandForComponent(comp), ConfigFileName: ConfigFileName(comp),
 			ConfigMapName: testDeployConfigMap, ConfigHash: testConfigHash}).Spec.Template
 	}
+	// A DHCPv6 server with an HA relationship runs as a Deployment.
+	templates["deployment-"+ComponentDhcp6+"-ha"] = BuildDeployment(DeploymentParams{CRName: testCRName, Namespace: testNamespace,
+		Component: ComponentDhcp6, Command: DefaultCommandForComponent(ComponentDhcp6), ConfigFileName: ConfigFileName(ComponentDhcp6),
+		ConfigMapName: testDeployConfigMap, ConfigHash: testConfigHash, HighAvailability: true}).Spec.Template
 	for name, tmpl := range templates {
 		t.Run(name, func(t *testing.T) {
 			c := tmpl.Spec.Containers[0]
@@ -68,8 +73,14 @@ func TestKeaContainersHaveProbes(t *testing.T) {
 				t.Errorf("probe timeouts: startup %d, liveness %d (period %d), readiness %d", c.StartupProbe.TimeoutSeconds,
 					c.LivenessProbe.TimeoutSeconds, c.LivenessProbe.PeriodSeconds, c.ReadinessProbe.TimeoutSeconds)
 			}
-			if !reflect.DeepEqual(c.ReadinessProbe.Exec.Command, health.ReadinessCommand(c.Name)) {
+			// Only a server with an HA relationship waits for it: every
+			// StatefulSet, and a Deployment built for one.
+			ha := strings.HasPrefix(name, "statefulset-") || strings.HasSuffix(name, "-ha")
+			if !reflect.DeepEqual(c.ReadinessProbe.Exec.Command, health.ReadinessCommand(c.Name, ha)) {
 				t.Errorf("readiness command %q", c.ReadinessProbe.Exec.Command)
+			}
+			if joins := strings.Contains(strings.Join(c.ReadinessProbe.Exec.Command, " "), health.ReasonHAJoining); joins != ha {
+				t.Errorf("readiness waits for the HA partner = %v, want %v", joins, ha)
 			}
 		})
 	}

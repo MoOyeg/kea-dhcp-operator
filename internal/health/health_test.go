@@ -18,7 +18,11 @@ package health
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -32,33 +36,122 @@ const (
 	ready   = `{ "status": "ready" }`
 )
 
-func TestAssess(t *testing.T) {
-	cases := []struct {
-		name, resp string
-		dhcp       bool
-		reason     string // "" for ready
-		inMsg      string
-	}{
-		{"healthy", response(enabled, ready), true, "", ""},
-		// HA disables service on a server that is synchronizing or waiting,
-		// and a hot standby serves no scope: both are ready.
-		{"disabled by HA", response(`"disabled-by-db-connection": [  ], "disabled-by-local-command": [ 2000 ], "disabled-by-remote-command": [ 2001 ], "disabled-by-user": false, "globally-disabled": true`, ready), true, "", ""},
-		{"database lost", response(`"disabled-by-db-connection": [ 1 ], "disabled-by-user": false, "globally-disabled": true`, ready), true, ReasonDatabaseUnavailable, "database"},
-		{"dhcp-disable", response(`"disabled-by-db-connection": [  ], "disabled-by-user": true, "globally-disabled": true`, ready), true, ReasonServiceDisabled, "dhcp-disable"},
-		{"sockets retrying", response(enabled, `{ "errors": [ "binding eth1: No such device" ], "status": "retrying" }`), true, ReasonSocketsNotReady, "retrying: binding eth1"},
-		{"no sockets", `[ { "arguments": { "pid": 1 }, "result": 0 } ]`, true, ReasonSocketsNotReady, "not open"},
-		{"command failed", `[ { "result": 1, "text": "boom" } ]`, true, ReasonStatusGetFailed, "boom"},
-		{"DHCP-DDNS answers", `[ { "arguments": { "pid": 1, "uptime": 3 }, "result": 0 } ]`, false, "", ""},
+// haResponse is a status-get response of a DHCPv4 server in an HA pair, in
+// Kea 3.0.2's formatting, with the given local and partner state. HA
+// disables the DHCP service of a server that does not serve, which is what
+// the dhcp-state shows for the joining states.
+func haResponse(local, partner string) string {
+	state := enabled
+	if slices.Contains(haJoiningStates, local) {
+		state = disabledByHA
 	}
-	for _, tc := range cases {
+	return `[ { "arguments": { "dhcp-state": { ` + state + ` }, "high-availability": [ { "ha-mode": "load-balancing", "ha-servers": { ` +
+		`"local": { "role": "primary", "scopes": [ "server1" ], "server-name": "server1", "state": "` + local + `", "system-time": "2026-12-29 02:03:54" }, ` +
+		`"remote": { "age": 4, "analyzed-packets": 0, "clock-skew": 0, "communication-interrupted": false, "connecting-clients": 0, "in-touch": true, ` +
+		`"last-scopes": [ "server2" ], "last-state": "` + partner + `", "role": "secondary", "server-name": "server2", "system-time": "2026-12-29 02:03:54", ` +
+		`"unacked-clients": 0, "unacked-clients-left": 0 } } } ], "multi-threading-enabled": true, "pid": 1, "sockets": ` + ready + `, "uptime": 5361 }, "result": 0 } ]`
+}
+
+const disabledByHA = `"disabled-by-db-connection": [  ], "disabled-by-local-command": [ 2000 ], "disabled-by-remote-command": [ 2001 ], "disabled-by-user": false, "globally-disabled": true`
+
+type assessCase struct {
+	name, resp string
+	dhcp, ha   bool
+	reason     string // "" for ready
+	inMsg      string
+}
+
+func assessCases() []assessCase {
+	cases := []assessCase{
+		{"healthy", response(enabled, ready), true, false, "", ""},
+		// Without an HA relationship of its own to check, service disabled
+		// by HA commands does not make a server unready.
+		{"disabled by HA", response(disabledByHA, ready), true, false, "", ""},
+		{"database lost", response(`"disabled-by-db-connection": [ 1 ], "disabled-by-user": false, "globally-disabled": true`, ready), true, false, ReasonDatabaseUnavailable, "database"},
+		{"dhcp-disable", response(`"disabled-by-db-connection": [  ], "disabled-by-user": true, "globally-disabled": true`, ready), true, false, ReasonServiceDisabled, "dhcp-disable"},
+		{"sockets retrying", response(enabled, `{ "errors": [ "binding eth1: No such device" ], "status": "retrying" }`), true, false, ReasonSocketsNotReady, "retrying: binding eth1"},
+		{"no sockets", `[ { "arguments": { "pid": 1 }, "result": 0 } ]`, true, false, ReasonSocketsNotReady, "not open"},
+		{"command failed", `[ { "result": 1, "text": "boom" } ]`, true, false, ReasonStatusGetFailed, "boom"},
+		{"DHCP-DDNS answers", `[ { "arguments": { "pid": 1, "uptime": 3 }, "result": 0 } ]`, false, false, "", ""},
+
+		// An HA server is ready once it serves or stands by, whatever its
+		// partner does, and not while it is still joining.
+		{"HA load-balancing", haResponse("load-balancing", "load-balancing"), true, true, "", ""},
+		{"HA hot-standby", haResponse("hot-standby", "hot-standby"), true, true, "", ""},
+		{"HA partner-down", haResponse("partner-down", "unavailable"), true, true, "", ""},
+		{"HA communication-recovery", haResponse("communication-recovery", "unavailable"), true, true, "", ""},
+		{"HA passive-backup", haResponse("passive-backup", "unavailable"), true, true, "", ""},
+		{"HA backup", haResponse("backup", "load-balancing"), true, true, "", ""},
+		{"HA terminated", haResponse("terminated", "terminated"), true, true, "", ""},
+		// The partner being in one of these states says nothing about us.
+		{"HA partner joining", haResponse("partner-down", "syncing"), true, true, "", ""},
+		{"HA partner ready", haResponse("load-balancing", "ready"), true, true, "", ""},
+		{"HA waiting", haResponse("waiting", "load-balancing"), true, true, ReasonHAJoining, "HA state waiting"},
+		{"HA syncing", haResponse("syncing", "partner-down"), true, true, ReasonHAJoining, "HA state syncing"},
+		{"HA ready", haResponse("ready", "partner-down"), true, true, ReasonHAJoining, "HA state ready"},
+		{"HA expected, none reported", response(enabled, ready), true, true, ReasonHAStateUnknown, "does not report"},
+		// The same joining response read for a server without the HA rule.
+		{"HA waiting, rule off", haResponse("waiting", "load-balancing"), true, false, "", ""},
+		{"HA database lost first", strings.Replace(haResponse("syncing", "partner-down"), `"disabled-by-db-connection": [  ]`, `"disabled-by-db-connection": [ 1 ]`, 1), true, true, ReasonDatabaseUnavailable, "database"},
+	}
+	return cases
+}
+
+func TestAssess(t *testing.T) {
+	for _, tc := range assessCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			s, err := Parse([]byte(tc.resp))
 			if err != nil {
 				t.Fatal(err)
 			}
-			a := Assess(s, tc.dhcp)
+			a := Assess(s, tc.dhcp, tc.ha)
 			if a.Ready != (tc.reason == "") || a.Reason != tc.reason || !strings.Contains(a.Message, tc.inMsg) {
 				t.Errorf("Assess = %+v, want reason %q with %q", a, tc.reason, tc.inMsg)
+			}
+		})
+	}
+}
+
+// The readiness probe is a shell script that matches the response as text,
+// and the operator parses the same response as JSON. Both must reach the
+// same verdict and name the same reason for every response. wget is replaced
+// by a script that prints the response; the probe itself runs unchanged.
+func TestReadinessScriptAgreesWithAssess(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh to run the probe script with")
+	}
+	for _, tc := range assessCases() {
+		if !tc.dhcp {
+			continue // DHCP-DDNS is probed with the liveness command
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "response"), []byte(tc.resp), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			fake := "#!/bin/sh\ncat '" + filepath.Join(dir, "response") + "'\n"
+			if err := os.WriteFile(filepath.Join(dir, wget), []byte(fake), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cmd := ReadinessCommand("dhcp4", tc.ha)
+			if cmd[0] != "sh" || cmd[1] != "-c" || len(cmd) != 3 {
+				t.Fatalf("readiness command is not a shell script: %q", cmd)
+			}
+			probe := exec.Command(sh, "-c", cmd[2])
+			probe.Env = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH")}
+			out, err := probe.CombinedOutput()
+			if tc.reason == "" {
+				if err != nil {
+					t.Errorf("the probe fails a response the operator reads as ready: %v: %s", err, out)
+				}
+				return
+			}
+			if err == nil || !strings.HasPrefix(string(out), tc.reason+":") {
+				t.Errorf("probe: err %v, output %q; the operator reads %s", err, out, tc.reason)
+			}
+			if tc.ha && tc.reason == ReasonHAJoining && !strings.Contains(string(out), tc.inMsg) {
+				t.Errorf("probe output %q does not name the state (%q)", out, tc.inMsg)
 			}
 		})
 	}
