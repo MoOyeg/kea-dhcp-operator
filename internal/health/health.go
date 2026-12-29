@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -145,6 +146,16 @@ const (
 	socketsReady = "ready"
 )
 
+// HAJoining reports whether state is an HA state of a server that has
+// started and does not hold its partner's leases or serve clients yet.
+func HAJoining(state string) bool {
+	return slices.Contains(haJoiningStates, state)
+}
+
+// HAStatePartnerDown is the HA state of a server that serves all clients
+// because it takes its partner for dead.
+const HAStatePartnerDown = "partner-down"
+
 func haJoiningMessage(state string) string {
 	return "the server is joining its HA partner (HA state " + state + ") and does not serve clients yet"
 }
@@ -202,6 +213,63 @@ func quoteAll(args []string) []string {
 		out[i] = "'" + a + "'"
 	}
 	return out
+}
+
+// leasePage is how many leases LeaseCountCommand asks Kea for at a time, and
+// leasePages how many pages it reads at most. Kea builds each answer in
+// memory on its main thread, so the page bounds what one request costs it,
+// like sync-page-limit bounds the pages HA partners fetch from each other.
+const (
+	leasePage  = 2000
+	leasePages = 500
+)
+
+// LeaseCountCommand prints how many DHCPv4 leases the server holds in its
+// lease database: the leases themselves, counted through lease4-get-page of
+// the lease commands hook, which every HA server loads. Kea's statistics do
+// not serve: a server that fetched its partner's leases reports none of them
+// in assigned-addresses (seen on Kea 3.0.2, where a peer holding 25 fetched
+// leases reported 0).
+//
+// The leases never leave the pod; the script prints the number, or says on
+// standard error why it could not count and exits 1. A page is continued from the
+// last address in it, read as the last IPv4 "ip-address" of the answer: a
+// lease whose user context has an "ip-address" of its own would mislead
+// that, so the script stops with an error when the next page would not
+// start further on.
+func LeaseCountCommand() []string {
+	q := func(s string) string { return "'" + s + "'" }
+	request := `{"command":"lease4-get-page","arguments":{"from":"'"$from"'","limit":` + fmt.Sprint(leasePage) + `}}`
+	lines := []string{
+		"from=start; n=0; i=0",
+		"while [ $i -lt " + fmt.Sprint(leasePages) + " ]; do",
+		"i=$((i+1))",
+		"r=$(" + wget + " -q -O - -T " + fmt.Sprint(RequestTimeoutSeconds) + " --header " + q("Content-Type: application/json") +
+			" --post-data " + q(request) + " " + url(PortDhcp4) + ") || { echo " + q("no answer to lease4-get-page") + " >&2; exit 1; }",
+		`case "$r" in *` + q(`"result": 0`) + `*|*` + q(`"result": 3`) + `*) ;; *) echo "lease4-get-page failed: $r" | head -c 200 >&2; exit 1;; esac`,
+		`c=${r#*` + q(`"count": `) + `}; c=${c%%[!0-9]*}; [ -n "$c" ] || c=0`,
+		"n=$((n+c))",
+		`[ "$c" -lt ` + fmt.Sprint(leasePage) + ` ] && { echo "$n"; exit 0; }`,
+		`next=$(echo "$r" | grep -oE ` + q(`"ip-address": "[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"`) + ` | tail -n 1); next=${next#*: \"}; next=${next%\"}`,
+		`[ -n "$next" ] && [ "$next" != "$from" ] || { echo "cannot read the page of leases after $from" >&2; exit 1; }`,
+		"from=$next",
+		"done",
+		"echo " + q("more than "+fmt.Sprint(leasePage*leasePages)+" leases") + " >&2; exit 1",
+	}
+	return []string{"sh", "-c", strings.Join(lines, "\n")}
+}
+
+// ParseLeaseCount reads the number LeaseCountCommand printed.
+func ParseLeaseCount(out []byte) (int, error) {
+	s := strings.TrimSpace(string(out))
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		if len(s) > 200 {
+			s = s[:200]
+		}
+		return 0, fmt.Errorf("lease count: %q", s)
+	}
+	return n, nil
 }
 
 // Status is the part of a status-get response the operator uses.
@@ -305,7 +373,7 @@ func Assess(s *Status, checkDHCP, ha bool) Assessment {
 			if state == "" {
 				return Assessment{Reason: ReasonHAStateUnknown, Message: haStateUnknownMessage}
 			}
-			if slices.Contains(haJoiningStates, state) {
+			if HAJoining(state) {
 				return Assessment{Reason: ReasonHAJoining, Message: haJoiningMessage(state)}
 			}
 		}

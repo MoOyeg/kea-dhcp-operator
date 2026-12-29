@@ -4,6 +4,7 @@ metadata:
   annotations:
     kea.openshift.io/applied-generation: "0"
     kea.openshift.io/config-revision: e91128c624
+    kea.openshift.io/rollout-template: 96184b57f6
     kea.openshift.io/template-revision: "6"
   labels:
     app.kubernetes.io/component: dhcp4
@@ -35,6 +36,7 @@ spec:
     metadata:
       annotations:
         kea.openshift.io/config-hash: e91128c62455d5ac
+        kea.openshift.io/ha-peer-settings: d7c41b8f18
       labels:
         app.kubernetes.io/component: dhcp4
         app.kubernetes.io/instance: ha-test

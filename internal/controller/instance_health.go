@@ -261,26 +261,13 @@ func (c instanceCollector) instance(ctx context.Context, pod *corev1.Pod, compon
 	if running, msg := keaContainerRunning(pod, component); !running {
 		return notReady(reasonKeaNotRunning, msg)
 	}
-	ctx, cancel := context.WithTimeout(ctx, execTimeout)
-	defer cancel()
-	out, err := c.exec.Exec(ctx, pod.Namespace, pod.Name, component, health.StatusCommand(health.Port(component)))
-	if err != nil {
-		if isForbidden(err) {
-			return unknown(reasonStatusCollectionDenied,
-				"the operator is not allowed to exec into this pod to run status-get: "+err.Error())
-		}
-		// The command ran and failed: the operator did reach the pod, and
-		// it is Kea that gave no answer. That is an observation of the
-		// instance, not a failed collection.
-		var exit utilexec.ExitError
-		if errors.As(err, &exit) && exit.Exited() {
-			return notReady(health.ReasonNotResponding,
-				truncate(fmt.Sprintf("no answer to status-get on the probe control socket: %v", err)))
-		}
-		return unknown(reasonStatusCollectionFailed, "running status-get in the pod: "+err.Error())
-	}
-	s, err := health.Parse(out)
-	if err != nil {
+	s, noAnswer, err := c.keaStatus(ctx, pod, component)
+	switch {
+	case noAnswer:
+		return notReady(health.ReasonNotResponding, truncate(fmt.Sprintf("no answer to status-get on the probe control socket: %v", err)))
+	case err != nil && isForbidden(err):
+		return unknown(reasonStatusCollectionDenied, "the operator is not allowed to exec into this pod to run status-get: "+err.Error())
+	case err != nil:
 		return unknown(reasonStatusCollectionFailed, err.Error())
 	}
 	if a := health.Assess(s, health.ChecksDHCPService(component), ha); !a.Ready {
@@ -292,6 +279,28 @@ func (c instanceCollector) instance(ctx context.Context, pod *corev1.Pod, compon
 		st.HA = haStatus(s.Args.HA[0])
 	}
 	return st
+}
+
+// keaStatus runs status-get in the pod's Kea container. noAnswer reports
+// that the command ran and failed: the operator did reach the pod, and it
+// is Kea that gave no answer. That is an observation of the server, not a
+// failed collection; err then says how the command failed.
+func (c instanceCollector) keaStatus(ctx context.Context, pod *corev1.Pod, component string) (s *health.Status, noAnswer bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, execTimeout)
+	defer cancel()
+	out, err := c.exec.Exec(ctx, pod.Namespace, pod.Name, component, health.StatusCommand(health.Port(component)))
+	if err != nil {
+		var exit utilexec.ExitError
+		if !isForbidden(err) && errors.As(err, &exit) && exit.Exited() {
+			return nil, true, err
+		}
+		if isForbidden(err) {
+			return nil, false, err
+		}
+		return nil, false, fmt.Errorf("running status-get in the pod: %w", err)
+	}
+	s, err = health.Parse(out)
+	return s, false, err
 }
 
 func haStatus(h health.HAStatus) *keav1alpha1.InstanceHAStatus {
