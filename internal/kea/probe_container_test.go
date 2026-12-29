@@ -172,7 +172,10 @@ func TestProbesAgainstKea(t *testing.T) {
 	})
 }
 
-const podmanExec = "exec"
+const (
+	podmanExec = "exec"
+	podmanRun  = "run"
+)
 
 func quoteAll(args []string) []string {
 	out := make([]string, len(args))

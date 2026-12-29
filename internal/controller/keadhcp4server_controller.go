@@ -196,6 +196,9 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	pp.appliedCredentials = rollout.applied
 	pp.keptRevisions = keptConfigRevisions(configHash, rollout, creds, pp.templateHold)
 	pp.existing = existing
+	if plan != nil {
+		pp.haConfigs = plan.configs
+	}
 	missing, err := missingHeldConfig(ctx, r.reader(), existing, server.Name, component, rollout, pp.templateHold)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -262,6 +265,8 @@ type dhcp4PodParams struct {
 	// a persistent volume; see planLeaseStorage.
 	leaseClaimName string
 	leaseClaim     *resources.LeaseClaimParams
+	// haConfigs are the configurations rendered for the HA ordinals.
+	haConfigs [][]byte
 	// keptRevisions are the configuration and credentials revisions whose
 	// objects stay staged; see collectStaleConfigs.
 	keptRevisions keptRevisions
@@ -462,7 +467,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 	// Last, on the pod template as it will be stored: how far a rolling
 	// update of it may go.
 	rollout, err := planHARollout(ctx, instanceCollector{reader: r.reader(), exec: r.Exec, now: time.Now}, server,
-		server.Spec.HighAvailability, component, sts, pp.existing, durable)
+		server.Spec.HighAvailability, component, sts, pp.existing, durable, pp.haConfigs)
 	if err != nil {
 		return readyReplicas, rollout, fmt.Errorf("planning the rolling update: %w", err)
 	}

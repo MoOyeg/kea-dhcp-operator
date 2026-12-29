@@ -38,6 +38,8 @@ import (
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
 	"github.com/openshift/ocp-kea-dhcp/internal/harollout"
 	"github.com/openshift/ocp-kea-dhcp/internal/health"
+	"github.com/openshift/ocp-kea-dhcp/internal/kea"
+	"github.com/openshift/ocp-kea-dhcp/internal/leasefile"
 	"github.com/openshift/ocp-kea-dhcp/internal/resources"
 )
 
@@ -148,8 +150,10 @@ func statefulSetPartition(sts *appsv1.StatefulSet) int {
 // or nil. When the operator does not step this workload (leases outlive the
 // pods, or the pair is not complete in the StatefulSet), desired keeps the
 // default strategy and the pods are replaced as soon as each is ready.
+// configs are the configurations just rendered for the ordinals, which a pod
+// of an earlier operator release is compared with.
 func planHARollout(ctx context.Context, c instanceCollector, owner client.Object, ha *keav1alpha1.HAConfig,
-	component string, desired *appsv1.StatefulSet, existing client.Object, durable bool) (haRollout, error) {
+	component string, desired *appsv1.StatefulSet, existing client.Object, durable bool, configs [][]byte) (haRollout, error) {
 	token := shortHash(desired.Spec.Template)
 	mergeOperatorAnnotations(desired, map[string]string{resources.RolloutTemplateAnnotation: token})
 	replicas := int32(1)
@@ -205,7 +209,12 @@ func planHARollout(ctx context.Context, c instanceCollector, owner client.Object
 				in.Pods[i].AtTarget = rev != "" && rev == live.Status.UpdateRevision
 				in.Pods[i].Baseline = rev != "" && rev == live.Status.CurrentRevision
 				in.Pods[i].PeerSettings = p.pod.Annotations[resources.HAPeerSettingsAnnotation]
+				in.Pods[i].Started = keaContainerStarted(p.pod, component)
 				obs.pods[i] = p.pod
+				if !hasProbeSocket(p.pod, component) {
+					in.Pods[i].Legacy = true
+					in.Pods[i].PeerSettings = obs.legacyPeerSettings(i, in.PeerSettings, configs)
+				}
 			}
 		}
 		out.plan = harollout.Decide(in, obs)
@@ -237,6 +246,118 @@ type keaObserver struct {
 	c         instanceCollector
 	component string
 	pods      []*corev1.Pod
+	// configs caches what runningConfig read, per ordinal.
+	configs map[int]runningConfig
+}
+
+type runningConfig struct {
+	data []byte
+	err  error
+}
+
+const (
+	// leaseFilesTimeout bounds reading a server's lease files.
+	leaseFilesTimeout = 30 * time.Second
+	// maxRunningConfig bounds the configuration read from a pod.
+	maxRunningConfig = 8 << 20
+)
+
+// keaContainerStarted returns when the pod's Kea container last started, or
+// the zero time when it is not running.
+func keaContainerStarted(pod *corev1.Pod, container string) time.Time {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == container && cs.State.Running != nil {
+			return cs.State.Running.StartedAt.Time
+		}
+	}
+	return time.Time{}
+}
+
+// read runs a fixed command in the Kea container of the pod at ordinal and
+// returns up to max bytes of its output. What keeps it from running is
+// reported as a *leasefile.Unavailable: the caller has no evidence then.
+func (o *keaObserver) read(ordinal int, command []string, max int) ([]byte, error) {
+	pod := o.pods[ordinal]
+	if pod == nil {
+		return nil, &leasefile.Unavailable{Reason: "the pod does not exist"}
+	}
+	if running, why := keaContainerRunning(pod, o.component); !running {
+		return nil, &leasefile.Unavailable{Reason: why}
+	}
+	ctx, cancel := context.WithTimeout(o.ctx, leaseFilesTimeout)
+	defer cancel()
+	var out []byte
+	var err error
+	if large, ok := o.c.exec.(largeOutputExecutor); ok {
+		out, err = large.ExecUpTo(ctx, pod.Namespace, pod.Name, o.component, command, max)
+	} else {
+		out, err = o.c.exec.Exec(ctx, pod.Namespace, pod.Name, o.component, command)
+	}
+	switch {
+	case err != nil && isForbidden(err):
+		return nil, &leasefile.Unavailable{Reason: "the operator is not allowed to exec into the pod; see RBAC in docs/health.md", Settled: true}
+	case err != nil:
+		return nil, &leasefile.Unavailable{Reason: truncate(err.Error())}
+	}
+	return out, nil
+}
+
+// runningConfig returns the configuration the Kea server at ordinal was
+// started with: the file in the pod, which the pod's init container wrote
+// once and Kea reads. Nothing of it is logged or reported; it can hold
+// credentials.
+func (o *keaObserver) runningConfig(ordinal int) ([]byte, error) {
+	if c, ok := o.configs[ordinal]; ok {
+		return c.data, c.err
+	}
+	data, err := o.read(ordinal, []string{"cat", resources.ConfigMountPath + "/" + resources.ConfigFileName(o.component)}, maxRunningConfig)
+	if err == nil && len(data) >= maxRunningConfig {
+		data, err = nil, &leasefile.Unavailable{Reason: fmt.Sprintf("the configuration in the pod is larger than %d bytes", maxRunningConfig)}
+	}
+	if o.configs == nil {
+		o.configs = map[int]runningConfig{}
+	}
+	o.configs[ordinal] = runningConfig{data: data, err: err}
+	return data, err
+}
+
+// legacyPeerSettings stands in for the peer settings annotation of a pod
+// rendered before the operator recorded it. It returns target, the
+// annotation of the pod template to roll out, when the configuration the pod
+// runs with needs the same of its HA partner as the configuration about to
+// be rolled out; another value when it needs something else; and "" when
+// that cannot be told.
+func (o *keaObserver) legacyPeerSettings(ordinal int, target string, configs [][]byte) string {
+	if target == "" || len(configs) == 0 {
+		return ""
+	}
+	running, err := o.runningConfig(ordinal)
+	if err != nil {
+		return ""
+	}
+	have, err := kea.HAWireSettings(running)
+	if err != nil {
+		return ""
+	}
+	// Every ordinal's configuration lists the same peers.
+	want, err := kea.HAWireSettings(configs[0])
+	if err != nil {
+		return ""
+	}
+	if have == want {
+		return target
+	}
+	return "running-config:" + have
+}
+
+// LeaseFiles reads the lease files of the server at ordinal, at the path its
+// own configuration gives.
+func (o *keaObserver) LeaseFiles(ordinal int) (*leasefile.Snapshot, error) {
+	config, err := o.runningConfig(ordinal)
+	if err != nil {
+		return nil, err
+	}
+	return leasefile.Read(config, func(command []string, max int) ([]byte, error) { return o.read(ordinal, command, max) })
 }
 
 func (o *keaObserver) Observe(ordinal int) harollout.Observation {
