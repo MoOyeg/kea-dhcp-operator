@@ -55,7 +55,7 @@ Readiness still never waits for the peer to be up:
 - **A failing synchronization stops the rollout.** A new pod whose partner answers heartbeats but cannot hand over its leases stays in `syncing`, and so stays unready. The rolling update does not go on to the peer that holds the leases, and that peer keeps serving.
 - **Peer Services publish unready pods.** The per-pod Services the HA peers reach each other through set `publishNotReadyAddresses: true`, so a pod that is not ready stays reachable by its partner. Joining needs that.
 
-One case is not covered. If a new pod cannot reach a partner that is running, for the whole of `max-response-delay`, Kea takes the partner for dead and the new pod serves alone with an empty lease file. It is then ready, and the rolling update replaces the peer that held the leases. That happens when the two revisions of a rolling update cannot talk to each other, for example after a change of the HA listener port or its TLS settings, or when a NetworkPolicy blocks the peers. Before such a change, export the leases as described in [Preserving memfile leases](ha.md#preserving-memfile-leases).
+Readiness alone does not cover one case. If a new pod cannot reach a partner that is running, for the whole of `max-response-delay`, Kea takes the partner for dead and the new pod serves alone with an empty lease file. It is then ready. That happens when the two revisions of a rolling update cannot talk to each other, for example after a change of the HA listener port or its TLS settings, or when a NetworkPolicy blocks the peers. For a DHCPv4 pair the operator therefore does not leave the pace of a rolling update to readiness: it clears each pod itself, on what the servers report and the leases they hold; see [Rolling updates of an HA pair](ha.md#rolling-updates-of-an-ha-pair). A DHCPv6 pair has only the readiness rule: before a change that keeps its peers from reaching each other, export the leases as described in [Preserving memfile leases](ha.md#preserving-memfile-leases).
 
 A failing readiness probe prints its reason first, for example `DatabaseUnavailable: DHCP service is disabled until the database connection is restored`. The kubelet records that line in the pod's `Unhealthy` event.
 
@@ -168,6 +168,8 @@ Fix the spec, and the next revision replaces the failed one: `RevisionProgressin
 
 **Polling.** While the condition is not `True`, the operator looks again every 30 seconds, whatever `Ready` says.
 
+**`RolloutBlocked`** (DHCPv4 HA pairs whose leases live in the pods) tells whether a rolling update is waiting for something the operator will not go on without. The operator clears each pod of such a pair for replacement itself, and only on evidence that the other pod holds the leases. `True` names what is missing (`PeerSettingsChanged`, `LeaseReplicationDisabled`, `LeaseHolderNotConfirmed`, `ReplacementNotJoined`, `ReplacementIsolated` or `ReplacementMissingLeases`) and what to do; a Warning event with the same reason is sent once. `False` has the reason `RolloutInProgress`, `NoRolloutPending` or `LeaseProtectionWaived`. The reasons, the actions and the approval are described in [Rolling updates of an HA pair](ha.md#rolling-updates-of-an-ha-pair). While a rollout goes on the operator looks again every 5 seconds, and every 30 seconds while it is blocked.
+
 These conditions keep four situations apart:
 
 - **The operator could not collect the status.** `HADegraded` is `Unknown`.
@@ -183,7 +185,7 @@ Collecting the instance status needs `create` on `pods/exec`. This grants runnin
   - **OLM, AllNamespaces install:** OLM grants it in every namespace.
   - **OLM, OwnNamespace or SingleNamespace install:** OLM grants it only in the target namespace. Kea pods in other namespaces, including the default `kea-system` when it is not the target, report `StatusCollectionDenied`.
   - **`make deploy`:** The Role exists only in the operator's namespace.
-- **Fixed command.** The operator runs only the fixed `wget` command shown above, and only in pods its workloads control.
+- **Fixed commands.** The operator runs only the fixed `wget` command shown above, and only in pods its workloads control. During the rolling update of a DHCPv4 HA pair it also runs a fixed script that counts the pod's leases with Kea's read-only `lease4-get-page` command on the same loopback socket. Neither changes anything in Kea.
 - **The ClusterRole is barely wider.** It only gains `get` on `replicasets`, to check that pods belong to a Deployment.
 
 To collect the status in another namespace without widening the install, bind the Role there:
@@ -194,13 +196,13 @@ oc create rolebinding kea-dhcp-pod-exec --role=kea-dhcp-pod-exec \
   --serviceaccount=<operator-namespace>:ocp-kea-dhcp-controller-manager -n <namespace>
 ```
 
-Denied collection changes nothing else: the probes and `Ready` work without it.
+Denied collection changes nothing in the probes and `Ready`, which work without it. It does stop the rolling update of a DHCPv4 HA pair with leases in its pods: the operator cannot see what the servers hold, clears no pod, and reports `RolloutBlocked=True`. Bind the Role as above, or approve the rollout as the condition describes.
 
 ## Upgrading to template revision 6
 
 Template revision 6 adds the probes, and the configuration gains the probe socket. On upgrade:
 
 - **Database lease backends:** the workloads move to revision 6 at once, and their pods roll once.
-- **Memfile workloads:** they keep their template, as for every template change, and report `RestartPending=True`. The configuration change from the probe socket is not treated as a reason to restart them. To move them to revision 6, approve the restart as described in [Operator upgrades and memfile leases](crds.md#operator-upgrades-and-memfile-leases), or let the next spec change apply it. Until then:
+- **Memfile workloads:** they keep their template, as for every template change, and report `RestartPending=True`. The configuration change from the probe socket is not treated as a reason to restart them. To move them to revision 6, approve the restart as described in [Operator upgrades and memfile leases](crds.md#operator-upgrades-and-memfile-leases), or let the next spec change apply it. For a DHCPv4 HA pair the rolling update that follows is stepped by the operator, which cannot ask pods of an earlier revision what they hold: it waits with `RolloutBlocked=True` until you approve it as described in [Upgrading the operator with memfile leases](ha.md#upgrading-the-operator-with-memfile-leases). Until then:
   - Their pods have no probes, and `Ready` is decided as before, from the running containers.
   - Their pods have no probe socket, so the operator does not exec into them. `status.instances` stays empty, and an HA server reports `HADegraded=Unknown` with reason `RestartPending`.

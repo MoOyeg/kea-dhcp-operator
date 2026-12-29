@@ -63,8 +63,10 @@ jobs:
         env:
           KEA_CONFIG_CHECK: "1"
         # An explicit bash shell runs with pipefail, so tee keeps test failures.
+        # The HA scenarios wait on Kea's own timers; the package takes several
+        # minutes, more than go test allows by default on a slow runner.
         shell: bash
-        run: go test ./internal/kea/ -count=1 -v 2>&1 | tee kea-parser.log
+        run: go test ./internal/kea/ -count=1 -v -timeout 20m 2>&1 | tee kea-parser.log
       - name: Kea images checked
         if: always()
         run: |

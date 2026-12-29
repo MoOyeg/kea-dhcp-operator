@@ -39,6 +39,7 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
+	"github.com/openshift/ocp-kea-dhcp/internal/harollout"
 	"github.com/openshift/ocp-kea-dhcp/internal/kea"
 	"github.com/openshift/ocp-kea-dhcp/internal/resources"
 )
@@ -52,8 +53,11 @@ type KeaDhcp4ServerReconciler struct {
 	Scheme      *runtime.Scheme
 	Recorder    record.EventRecorder
 	IsOpenShift bool
-	// Exec runs status-get in the Kea pods for their status; nil skips it.
+	// Exec runs status-get in the Kea pods for their status; nil skips it,
+	// and with it the stepping of HA rolling updates, which rests on it.
 	Exec PodExecutor
+	// waits tracks rollouts that wait; see reportHARollout.
+	waits rolloutWaits
 }
 
 // +kubebuilder:rbac:groups=kea.openshift.io,resources=keadhcp4servers,verbs=get;list;watch;create;update;patch;delete
@@ -202,10 +206,13 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 6. Reconcile workload (StatefulSet for HA, Deployment otherwise).
-	readyReplicas, err := r.reconcileDhcp4Workload(ctx, server, component, pp, replicas, configHash, storkAgent, haEnabled)
+	readyReplicas, rollout4, err := r.reconcileDhcp4Workload(ctx, server, component, pp, replicas, configHash, storkAgent, haEnabled, durable)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	waiting := rollout4.stepped && rollout4.plan.Phase == harollout.Waiting
+	stepRecheck := reportHARollout(&server.Status.Conditions, r.Recorder, server, rollout4,
+		r.waits.overdue(client.ObjectKeyFromObject(server), waiting))
 
 	// 7. Reconcile Service if control socket is HTTP.
 	if err := r.reconcileDhcp4ControlService(ctx, server, component); err != nil {
@@ -226,6 +233,9 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	r.Recorder.Event(server, corev1.EventTypeNormal, "Reconciled", "Successfully reconciled KeaDhcp4Server")
 
+	if stepRecheck > 0 && (recheck == 0 || stepRecheck < recheck) {
+		recheck = stepRecheck
+	}
 	return ctrl.Result{RequeueAfter: recheck}, nil
 }
 
@@ -309,7 +319,8 @@ func (r *KeaDhcp4ServerReconciler) resolveDhcp4StorkAgent(ctx context.Context, s
 }
 
 // reconcileDhcp4Workload reconciles the StatefulSet (HA) or Deployment (standard)
-// workload and returns the number of ready replicas.
+// workload and returns the number of ready replicas and, for an HA pair
+// whose rolling updates the operator steps, where its rollout stands.
 func (r *KeaDhcp4ServerReconciler) reconcileDhcp4Workload(
 	ctx context.Context,
 	server *keav1alpha1.KeaDhcp4Server,
@@ -319,11 +330,13 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4Workload(
 	configHash string,
 	storkAgent *resources.StorkSidecarParams,
 	haEnabled bool,
-) (int32, error) {
+	durable bool,
+) (int32, haRollout, error) {
 	if haEnabled {
-		return r.reconcileDhcp4HAWorkload(ctx, server, component, pp, replicas, configHash, storkAgent)
+		return r.reconcileDhcp4HAWorkload(ctx, server, component, pp, replicas, configHash, storkAgent, durable)
 	}
-	return r.reconcileDhcp4Deployment(ctx, server, component, pp, replicas, configHash, storkAgent)
+	ready, err := r.reconcileDhcp4Deployment(ctx, server, component, pp, replicas, configHash, storkAgent)
+	return ready, haRollout{}, err
 }
 
 // reconcileDhcp4HAWorkload reconciles the headless Service, per-pod Services and
@@ -336,8 +349,10 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 	replicas *int32,
 	configHash string,
 	storkAgent *resources.StorkSidecarParams,
-) (int32, error) {
+	durable bool,
+) (int32, haRollout, error) {
 	var readyReplicas int32
+	var rollout haRollout
 
 	// HA mode: create headless Service + StatefulSet.
 	haPort, _ := kea.HAListenerPort(server.Spec.HighAvailability, server.Spec.ControlSocket)
@@ -351,7 +366,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 		Protocol:  corev1.ProtocolTCP,
 	})
 	if err := reconcileResource(ctx, r.Client, r.Scheme, server, hlSvc); err != nil {
-		return readyReplicas, fmt.Errorf("reconciling headless Service: %w", err)
+		return readyReplicas, rollout, fmt.Errorf("reconciling headless Service: %w", err)
 	}
 
 	// Per-ordinal configuration objects of this revision (see applyHAConfigs).
@@ -381,7 +396,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 	for i := int32(0); i < *replicas; i++ {
 		perPodSvc := resources.BuildPerPodService(svcParams, int(i))
 		if err := reconcileResource(ctx, r.Client, r.Scheme, server, perPodSvc); err != nil {
-			return readyReplicas, fmt.Errorf("reconciling per-pod Service for ordinal %d: %w", i, err)
+			return readyReplicas, rollout, fmt.Errorf("reconciling per-pod Service for ordinal %d: %w", i, err)
 		}
 	}
 
@@ -396,7 +411,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 		}
 		headlessHostname := u.Hostname()
 		if err := resources.ValidateHostname(headlessHostname); err != nil {
-			return readyReplicas, fmt.Errorf("HA peer %d URL: %w", i, err)
+			return readyReplicas, rollout, fmt.Errorf("HA peer %d URL: %w", i, err)
 		}
 		perPodSvcName := resources.PerPodServiceName(server.Name, component, i)
 		perPodSvcHostname := fmt.Sprintf("%s.%s.svc.cluster.local", perPodSvcName, server.Namespace)
@@ -438,6 +453,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 		StorkAgent:         storkAgent,
 		ConfigSecretNames:  secretNames,
 		LeaseClaim:         pp.leaseClaim,
+		HAPeerSettings:     haPeerSettings(server.Spec.HighAvailability),
 	}
 	sts := resources.BuildStatefulSet(sp)
 	withAppliedCredentials(sts, pp.appliedCredentials)
@@ -445,8 +461,15 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 	if pp.templateHold.keep == nil {
 		recordConfigRevision(sts, pp.existing, rev)
 	}
+	// Last, on the pod template as it will be stored: how far a rolling
+	// update of it may go.
+	rollout, err := planHARollout(ctx, instanceCollector{reader: r.reader(), exec: r.Exec, now: time.Now}, server,
+		server.Spec.HighAvailability, component, sts, pp.existing, durable)
+	if err != nil {
+		return readyReplicas, rollout, fmt.Errorf("planning the rolling update: %w", err)
+	}
 	if err := reconcileResource(ctx, r.Client, r.Scheme, server, sts); err != nil {
-		return readyReplicas, fmt.Errorf("reconciling StatefulSet: %w", err)
+		return readyReplicas, rollout, fmt.Errorf("reconciling StatefulSet: %w", err)
 	}
 	r.collectStaleHAConfigs(ctx, server, component, sts)
 
@@ -459,7 +482,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 	if err := r.Get(ctx, stsKey, currentSTS); err == nil {
 		readyReplicas = currentSTS.Status.ReadyReplicas
 	}
-	return readyReplicas, nil
+	return readyReplicas, rollout, nil
 }
 
 // reconcileDhcp4Deployment reconciles the standard (non-HA) Deployment workload,

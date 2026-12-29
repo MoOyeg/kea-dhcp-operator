@@ -11,6 +11,7 @@ This guide walks through deploying a Kea DHCPv4 server in **High Availability (H
 - [Step 3: Deploy a Basic HA Server (memfile)](#step-3-deploy-a-basic-ha-server-memfile)
 - [Step 4: Verify HA Status](#step-4-verify-ha-status)
 - [Step 5: Test DHCP Lease Acquisition](#step-5-test-dhcp-lease-acquisition)
+- [Rolling updates of an HA pair](#rolling-updates-of-an-ha-pair)
 - [Changing between standalone and HA](#changing-between-standalone-and-ha)
 - [Appendix A: HA with MySQL Backend (Percona XtraDB)](#appendix-a-ha-with-mysql-backend-percona-xtradb)
 - [Appendix B: HA on a Secondary Network (NAD)](#appendix-b-ha-on-a-secondary-network-nad)
@@ -337,6 +338,59 @@ kubectl logs -n kea-system dhcp4-ha-dhcp4-0 -c dhcp4 | grep DHCP4_LEASE_ALLOC
 
 ---
 
+## Rolling updates of an HA pair
+
+Applies to a `KeaDhcp4Server` with `highAvailability` whose leases live in the pods (memfile without `leaseStorage`, the default) and whose two active servers both run in its StatefulSet. The two pods are then each other's only copy of the leases, and a rolling update must not replace the second pod before the first replacement holds them.
+
+The operator steps such a rollout itself. It keeps the StatefulSet's rolling-update partition (`spec.updateStrategy.rollingUpdate.partition`) above every pod it has not cleared, and lowers it one pod at a time:
+
+1. A new pod template is stored with the partition at the number of replicas, so the StatefulSet controller replaces nothing yet.
+2. The pod with the highest ordinal is cleared when both servers serve in the pair's normal state (`load-balancing` or `hot-standby`), each sees the other in that state, and the pod that stays holds at least as many leases as the pod to be replaced. The operator reads this from the servers: `status-get` and a count of the lease records, in each pod.
+3. The other pod is cleared by the same test once the replacement has joined. Then the partition returns to the number of replicas.
+
+A pod's readiness and the passing of time never clear a pod. A replacement that is ready but has not fetched the leases, for whatever reason, keeps the other pod in place for as long as it takes. The partition stored in the StatefulSet is the only record of progress, so an operator that restarts continues at the same step.
+
+Backup servers (`role: backup`) are replaced without this test. Pairs with a database lease backend or lease storage on persistent volumes, pairs with one active server outside the StatefulSet, and DHCPv6 servers are not stepped: their pods are replaced as soon as each new pod is ready.
+
+### When a rollout stops
+
+`RolloutBlocked=True` on the resource says what keeps the rollout from going on, and a Warning event with the same reason is sent once. The pods not yet replaced keep serving with their leases the whole time.
+
+| Reason | What it means | What to do |
+|---|---|---|
+| `PeerSettingsChanged` | The new template changes how the peers reach each other: mode, peer names, roles, URLs (the HA listener port is part of them) or TLS. An old and a new pod could not synchronize. Refused before any pod is replaced. | Withdraw that change, or see [Changes the peers must make together](#changes-the-peers-must-make-together). |
+| `LeaseReplicationDisabled` | `sync-leases` or `send-lease-updates` is `false`: a new pod never holds its partner's leases. Refused before any pod is replaced. | Turn them back on, or approve the rollout if the leases do not matter. |
+| `LeaseHolderNotConfirmed` | Before a pod of the previous template is replaced: the two servers are not in step, or their leases could not be counted. The message gives each server's HA state. | Restore communication between the pods. If the operator could not exec into the pods, see [RBAC](health.md#rbac). |
+| `ReplacementNotJoined` | The new pod does not run, does not answer, or has not finished joining its partner. Reported after two minutes; a join normally takes seconds. | Look at the new pod (`kubectl describe`, logs). Correcting the resource replaces that pod again, not the one that holds the leases. |
+| `ReplacementIsolated` | The new pod serves without its partner while the other pod serves too. It started with an empty lease database, so it can offer addresses that are leased to other clients. Reported at once. | Restore communication between the pods (NetworkPolicy, peer Services), or withdraw the change. See below. |
+| `ReplacementMissingLeases` | The new pod serves next to its partner but holds fewer leases. Kea does not fetch the leases again when two servers that both served alone find each other. | Delete the pod the message names. It starts again and synchronizes before it serves. |
+
+The condition is `False` with the reason `RolloutInProgress` while a rollout goes on, and `NoRolloutPending` at rest. Resources the operator does not step have no `RolloutBlocked` condition.
+
+**An isolated replacement.** The operator never replaces the remaining lease holder in this state, so the leases themselves stay safe. It does not stop the isolated pod from answering clients: both servers take the other for dead and answer every client, the new one without knowing what is leased. Kea probes an address before offering it only when `ping-check` is configured. Treat `ReplacementIsolated` as urgent. The way out is always one of: restore communication (then delete the replacement if it reports `ReplacementMissingLeases`), or withdraw the change, which replaces the isolated pod with one of the previous template.
+
+### Changes the peers must make together
+
+A change of the HA listener port, the peer URLs, the mode or the TLS settings cannot be rolled out one pod at a time: the two revisions cannot talk to each other. The operator refuses it with `PeerSettingsChanged`. To make such a change:
+
+1. Export the leases from one pod as described in [Preserving memfile leases](#preserving-memfile-leases).
+2. Approve this rollout without lease protection. The condition's message gives the exact value, which names the pod template it applies to:
+
+   ```bash
+   kubectl annotate kd4 <name> -n <namespace> --overwrite kea.openshift.io/approve-lease-loss=<value from the message>
+   ```
+
+3. The pods are then replaced as in a plain rolling update. Import the leases into each new pod as soon as it runs.
+
+The approval covers that one pod template. Any later change is protected again; remove the annotation when the rollout is done.
+
+### Limits
+
+- **Order.** A StatefulSet replaces pods from the highest ordinal down. When pod 0 is broken and pod 1 holds the leases, a new template cannot reach pod 0 without replacing pod 1 first, and the operator will not clear pod 1. Delete pod 0 to restart it with the template it has, or approve the rollout after exporting the leases.
+- **Pods started by an earlier operator** do not record their peer settings, so the first rollout after an upgrade cannot refuse a peer change up front. It stops at the first pod instead, with `ReplacementIsolated`, and the lease holder stays.
+- **The lease count compares numbers, not records.** It catches a replacement that joined without fetching; it does not prove that two equal counts are the same leases.
+- **`RolloutBlocked` needs the operator to exec into the pods.** Where that is denied, nothing can be read, no pod is cleared, and the condition says so.
+
 ## Changing between standalone and HA
 
 A standalone server runs as a Deployment and an HA server as a StatefulSet. Adding or removing `high-availability` on an existing CR would start the new workload next to the old one, and both would answer DHCP requests for the same pool. The operator therefore refuses the change in place and never writes or scales anything for it. The running workload keeps serving unchanged, and an umbrella `KeaServer` reports the child as not ready.
@@ -371,7 +425,7 @@ To change the mode during a maintenance window:
 
 When an operator release changes how HA pods are rendered, the StatefulSet rolls both peers. The operator does not start that on its own for memfile workloads: it keeps their existing pod template and reports `RestartPending=True`; see [Operator upgrades and memfile leases](crds.md#operator-upgrades-and-memfile-leases).
 
-From template revision 6 on, a rolling update replaces one peer at a time and waits until the new peer has fetched the leases from the other; see [Readiness of an HA server](health.md#readiness-of-an-ha-server). That also holds for the update that moves a pair to revision 6, because the new pods carry the rule. It does not hold when the old and the new peer cannot reach each other during the update, for example when the same change moves the HA listener port or its TLS settings. In that case, and whenever losing the leases is not acceptable, export the leases from one peer first, approve the restart, then import them into each new pod as described in [Preserving memfile leases](#preserving-memfile-leases).
+From template revision 6 on, the operator steps the rolling update of a DHCPv4 pair: it replaces one peer and clears the other only when the new peer serves with it and holds the leases; see [Rolling updates of an HA pair](#rolling-updates-of-an-ha-pair). That also holds for the update that moves a pair to revision 6. The pods of the earlier revision have no probe control socket, so the operator has no way to ask them for their HA state or their leases. The rollout waits before the first pod with `RolloutBlocked=True` (`LeaseHolderNotConfirmed`), and the message says that the pods are from an earlier release. For that one update, as for every template change before it, export the leases from one peer, approve the rollout with the annotation the condition names, then import them into each new pod as described in [Preserving memfile leases](#preserving-memfile-leases). DHCPv6 pairs are not stepped: they rely on [the readiness of an HA server](health.md#readiness-of-an-ha-server).
 
 ### If the target does not start
 

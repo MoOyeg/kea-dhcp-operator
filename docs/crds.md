@@ -61,7 +61,7 @@ Manages a **Kea DHCPv4 server** (`kea-dhcp4` daemon).
 | `readyReplicas` | Number of ready pods |
 | `configHash` | SHA-256 hash of the rendered configuration |
 | `configMapRef` | Name of the ConfigMap containing the config |
-| `conditions` | `Ready`, `ConfigurationValid`, `Progressing`, and `Degraded` when something blocks the requested configuration |
+| `conditions` | `Ready`, `ConfigurationValid`, `Progressing`, and `Degraded` when something blocks the requested configuration. An HA pair with leases in its pods also has `RolloutBlocked`; see [Rolling updates of an HA pair](ha.md#rolling-updates-of-an-ha-pair) |
 
 When the spec cannot be rendered or run, `ConfigurationValid=False` names the
 reason (`RenderError` and, for `KeaControlAgent`, `ImageRequired` or
@@ -229,7 +229,7 @@ An approval covers only the revision it names; a later rotation is held again. T
 
 ### Operator upgrades and memfile leases
 
-An operator release can render the pod template differently, which restarts the pods. With memfile leases that restart can discard the leases: a standalone server always loses them, and an HA pair loses them when the new peer cannot fetch them from the old one during the rolling update (see [Readiness of an HA server](health.md#readiness-of-an-ha-server)). The operator therefore keeps the existing pod template of such workloads after an upgrade and reports `RestartPending=True`, naming the new template revision. The new template is applied with the next spec or configuration change, when a database lease backend is used, or when you approve it:
+An operator release can render the pod template differently, which restarts the pods. With memfile leases that restart can discard the leases: a standalone server always loses them, and an HA pair loses them when both peers are replaced before a new one has fetched them from an old one (see [Rolling updates of an HA pair](ha.md#rolling-updates-of-an-ha-pair)). The operator therefore keeps the existing pod template of such workloads after an upgrade and reports `RestartPending=True`, naming the new template revision. The new template is applied with the next spec or configuration change, when a database lease backend is used, or when you approve it:
 
 ```bash
 kubectl annotate kd4 <name> -n <namespace> --overwrite kea.openshift.io/approve-restart=<revision>
@@ -244,7 +244,7 @@ A workload last written by v0.0.35 or earlier has no record of the spec generati
 - Workloads with a database lease backend move to revision 5 at once. Their pods roll once.
 - Memfile workloads keep their old template and report `RestartPending=True`, so they stay exposed to the crash loop until they move to revision 5. Approve the restart (after preserving the leases if they matter), or let the next spec or configuration change apply it. Until then, recover a pod that loops with `DHCP4_ALREADY_RUNNING` by deleting it.
 
-**Template revision 6 (health probes).** The DHCPv4, DHCPv6 and DHCP-DDNS containers get startup, liveness and readiness probes, and the rendered configuration gains a loopback probe control socket; see [Health probes and status](health.md). Database-backed workloads roll once. Memfile workloads keep their template and report `RestartPending=True`; the configuration change from the probe socket alone does not restart them. The readiness probe of a server with high availability also waits until the server has joined its partner, so a rolling update of an HA pair replaces the second peer only after the first has fetched the leases; see [Readiness of an HA server](health.md#readiness-of-an-ha-server).
+**Template revision 6 (health probes).** The DHCPv4, DHCPv6 and DHCP-DDNS containers get startup, liveness and readiness probes, and the rendered configuration gains a loopback probe control socket; see [Health probes and status](health.md). Database-backed workloads roll once. Memfile workloads keep their template and report `RestartPending=True`; the configuration change from the probe socket alone does not restart them. The readiness probe of a server with high availability also waits until the server has joined its partner; see [Readiness of an HA server](health.md#readiness-of-an-ha-server). The operator steps the rolling update of a DHCPv4 HA pair whose leases live in its pods: it replaces one peer and clears the other only when the new one serves with it and holds the leases, and reports `RolloutBlocked` when that does not happen; see [Rolling updates of an HA pair](ha.md#rolling-updates-of-an-ha-pair). The pods of such a pair record the HA settings they were started with in the `kea.openshift.io/ha-peer-settings` annotation. The update that moves a memfile pair from an earlier revision to revision 6 still needs the lease export and import, because the operator cannot ask the earlier pods what they hold.
 
 Upgrading the operator never restarts pods to start tracking credentials: workloads created by an earlier release adopt their current revision, recorded on the Deployment or StatefulSet object, without a pod template change. A Secret rotated before the upgrade is therefore not detected until it changes again.
 

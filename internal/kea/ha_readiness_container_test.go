@@ -58,12 +58,17 @@ type haPair struct {
 	// leaseDir, when set for a server, is mounted where Kea keeps its lease
 	// file, so the server starts with the leases the test wrote there.
 	leaseDir [2]string
+	// tune adjusts the HA settings every configuration of the pair is
+	// rendered from.
+	tune []func(ha *keav1alpha1.HAConfig)
 }
 
-func newHAPair(t *testing.T, k keaContainers) *haPair {
+// newHAPair prepares a pair whose HA settings are the test defaults changed
+// by tune.
+func newHAPair(t *testing.T, k keaContainers, tune ...func(ha *keav1alpha1.HAConfig)) *haPair {
 	t.Helper()
 	p := &haPair{t: t, podman: k.podman, image: k.image(t, resources.ComponentDhcp4),
-		id: fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000)}
+		id: fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000), tune: tune}
 	p.network = "kea-ha-" + p.id
 	// Find a free /24 for the pair.
 	var out string
@@ -88,32 +93,43 @@ func newHAPair(t *testing.T, k keaContainers) *haPair {
 		_, _ = p.run("network", "rm", "-f", p.network)
 	})
 
-	heartbeat, maxResponse, maxAck, unacked := int32(haHeartbeatDelay), int32(haMaxResponseDelay), int32(1000), int32(0)
 	for i := range p.conf {
-		ha := &keav1alpha1.HAConfig{
-			ThisServerName: p.serverName(i), Mode: testHAModeLB,
-			HeartbeatDelay: &heartbeat, MaxResponseDelay: &maxResponse, MaxAckDelay: &maxAck, MaxUnackedClients: &unacked,
-			Peers: []keav1alpha1.HAPeer{
-				{Name: p.serverName(0), URL: "http://" + p.ip(0) + ":8000/", Role: testRolePrimary},
-				{Name: p.serverName(1), URL: "http://" + p.ip(1) + ":8000/", Role: testRoleSecondary},
-			},
-		}
-		spec := &keav1alpha1.KeaDhcp4ServerSpec{
-			InterfacesConfig: keav1alpha1.InterfacesConfig{Interfaces: []string{"*"}, DHCPSocketType: testDHCPSocketUDP},
-			Subnet4: []keav1alpha1.Subnet4{{ID: 1, Subnet: p.prefix + ".0/24",
-				Pools: []keav1alpha1.Pool4{{Pool: p.prefix + ".100 - " + p.prefix + ".199"}}}},
-			HighAvailability: ha,
-		}
-		data, err := NewDhcp4ConfigRenderer(spec).RenderJSONWithServerName(p.serverName(i))
-		if err != nil {
-			t.Fatal(err)
-		}
 		p.conf[i] = t.TempDir()
-		if err := os.WriteFile(filepath.Join(p.conf[i], resources.ConfigFileName(resources.ComponentDhcp4)), data, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		p.render(i)
 	}
 	return p
+}
+
+// render writes the configuration the operator renders for server i, with
+// the pair's HA settings changed further by change: the configuration of a
+// new revision of that server.
+func (p *haPair) render(i int, change ...func(ha *keav1alpha1.HAConfig)) {
+	p.t.Helper()
+	heartbeat, maxResponse, maxAck, unacked := int32(haHeartbeatDelay), int32(haMaxResponseDelay), int32(1000), int32(0)
+	ha := &keav1alpha1.HAConfig{
+		ThisServerName: p.serverName(i), Mode: testHAModeLB,
+		HeartbeatDelay: &heartbeat, MaxResponseDelay: &maxResponse, MaxAckDelay: &maxAck, MaxUnackedClients: &unacked,
+		Peers: []keav1alpha1.HAPeer{
+			{Name: p.serverName(0), URL: "http://" + p.ip(0) + ":8000/", Role: testRolePrimary},
+			{Name: p.serverName(1), URL: "http://" + p.ip(1) + ":8000/", Role: testRoleSecondary},
+		},
+	}
+	for _, f := range append(append([]func(*keav1alpha1.HAConfig){}, p.tune...), change...) {
+		f(ha)
+	}
+	spec := &keav1alpha1.KeaDhcp4ServerSpec{
+		InterfacesConfig: keav1alpha1.InterfacesConfig{Interfaces: []string{"*"}, DHCPSocketType: testDHCPSocketUDP},
+		Subnet4: []keav1alpha1.Subnet4{{ID: 1, Subnet: p.prefix + ".0/24",
+			Pools: []keav1alpha1.Pool4{{Pool: p.prefix + ".100 - " + p.prefix + ".199"}}}},
+		HighAvailability: ha,
+	}
+	data, err := NewDhcp4ConfigRenderer(spec).RenderJSONWithServerName(p.serverName(i))
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(p.conf[i], resources.ConfigFileName(resources.ComponentDhcp4)), data, 0o644); err != nil {
+		p.t.Fatal(err)
+	}
 }
 
 func (p *haPair) run(args ...string) (string, error) {
