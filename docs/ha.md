@@ -371,7 +371,7 @@ The condition is `False` with the reason `RolloutInProgress` while a rollout goe
 
 ### Pods of an earlier release
 
-Pods rendered before template revision 6 (v0.0.40 and earlier) have no probe control socket, so the operator cannot ask them for their HA state or their leases. For the one rollout that replaces them, it reads what each server wrote instead. In each such pod it runs two fixed commands: `cat` of the configuration the server was started with, and a script that prints the server's lease files. Neither talks to Kea or changes anything.
+Pods rendered before template revision 6 (v0.0.40 and earlier) have no probe control socket, so the operator cannot ask them for their HA state or their leases. For the one rollout that replaces them, it reads what each server wrote instead. In each such pod it runs two fixed commands: `cat` of the configuration the server was started with, and a script that prints the server's lease files. Neither talks to Kea or changes anything. In the second step it runs the same two commands in the revision-6 replacement too: the replacement is asked for its HA state like any pod of the current release, and its lease files are read as well, to compare them with those of the pod of the earlier release that is still there.
 
 This comparison of lease records applies only to that rollout, while a pod of an earlier release is still there. Every other rollout, from one revision-6 template to the next, asks both servers and compares their lease counts, as described above.
 
