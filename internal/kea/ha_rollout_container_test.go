@@ -80,7 +80,39 @@ func newRolloutPair(t *testing.T, k keaContainers, tune ...func(ha *keav1alpha1.
 		config:   map[string]func(int){firstRevision: func(i int) { p.render(i) }},
 		settings: map[string]string{firstRevision: "settings-1"}}
 	r.up(r.want)
+	r.waitInStep(30 * time.Second)
 	return r
+}
+
+// waitInStep waits until each server reports the pair's HA mode as its state
+// and sees its partner in the same state, in touch: the pair at rest that
+// the scenarios start from. Readiness does not wait for that. A server learns
+// its partner's state from the next heartbeat, so right after both reach
+// the mode one of them can still see the other in the ready state, and the
+// operator rightly does not clear a pod then.
+func (r *rolloutPair) waitInStep(timeout time.Duration) {
+	r.t.Helper()
+	inStep := func(i int) bool {
+		s, err := r.status(i)
+		if err != nil || len(s.Args.HA) == 0 {
+			return false
+		}
+		ha := s.Args.HA[0]
+		remote := ha.Servers.Remote
+		return ha.Servers.Local.State == ha.Mode && remote != nil && remote.InTouch &&
+			!remote.CommunicationInterrupted && remote.LastState == ha.Mode
+	}
+	start, polls := time.Now(), 0
+	for ; !inStep(0) || !inStep(1); time.Sleep(200 * time.Millisecond) {
+		polls++
+		if time.Since(start) > timeout {
+			r.t.Fatalf("the pair is not in step %s after both servers were ready (HA states %s, %s)",
+				timeout, r.state(0), r.state(1))
+		}
+	}
+	if polls > 0 {
+		r.t.Logf("the pair came in step %s after both servers were ready", time.Since(start).Round(100*time.Millisecond))
+	}
 }
 
 // newRevision is a new pod template: the StatefulSet controller has seen it
