@@ -276,7 +276,7 @@ func (p *upgradePair) startContainers(i int, w *goldenWorkload) {
 		dirs[v.Name] = dir
 	}
 	args := func(c corev1.Container, extra ...string) []string {
-		a := append([]string{"run"}, extra...)
+		a := append([]string{podmanRun}, extra...)
 		a = append(a, "--pod", p.podName(i))
 		if sc := c.SecurityContext; sc != nil && sc.Capabilities != nil {
 			for _, d := range sc.Capabilities.Drop {
@@ -608,10 +608,22 @@ func clients(from, n int) []int {
 	return out
 }
 
-// up waits for the pair to serve and has n clients obtain a lease.
+// up waits for the pair to serve and has n clients obtain a lease. The last
+// of them comes more than a minute after the servers started: a lease dated
+// sooner after a server's start does not show the operator that the server
+// has taken part in the pair since.
 func (p *upgradePair) up(n int) {
 	p.t.Helper()
-	p.obtain(90*time.Second, clients(0, n)...)
+	p.obtain(90*time.Second, clients(0, n-1)...)
+	started, other := p.started(0), p.started(1)
+	if started.IsZero() || other.IsZero() {
+		p.t.Fatal("a server stopped while the clients obtained their leases")
+	}
+	if other.After(started) {
+		started = other
+	}
+	time.Sleep(time.Until(started.Add(63 * time.Second)))
+	p.obtain(30*time.Second, n-1)
 }
 
 // leaseRecord is a lease as lease4-get-all returns it.
@@ -780,6 +792,100 @@ func sortedClients(truth map[int]string) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// TestLeaseFileInspectionInKeaImage runs the operator's lease file command
+// with the shell and tools of the Kea image, over lease files as Kea leaves
+// them and as it does not.
+func TestLeaseFileInspectionInKeaImage(t *testing.T) {
+	k := keaContainerCheck(t)
+	image := k.image(t, resources.ComponentDhcp4)
+	const header = "address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context,pool_id\n"
+	soon := time.Now().Add(time.Hour).Unix()
+	row := func(last int, valid int, expire int64) string {
+		return fmt.Sprintf("192.0.2.%d,02:00:00:00:00:%02x,,%d,%d,1,0,0,,0,,0\n", last, last, valid, expire)
+	}
+	const name = "kea-leases4.csv"
+	for title, tc := range map[string]struct {
+		files map[string]string
+		// want is the leases by last byte of the address, or nil.
+		want []int
+		// reason is what the reading is refused for.
+		reason string
+	}{
+		"a journal": {
+			files: map[string]string{name: header + row(10, 3600, soon) + row(11, 3600, soon) + row(10, 3600, soon+60)},
+			want:  []int{10, 11},
+		},
+		"the result of a cleanup and the journal after it": {
+			files: map[string]string{name + ".2": header + row(10, 3600, soon) + row(11, 3600, soon), name: header + row(11, 0, soon) + row(12, 3600, soon)},
+			want:  []int{10, 12},
+		},
+		"a cleanup that finished and has not tidied up": {
+			files: map[string]string{name + ".2": header + row(10, 3600, soon), name + ".1": header + row(11, 3600, soon),
+				name + ".completed": header + row(11, 3600, soon), name: header + row(12, 3600, soon)},
+			want: []int{11, 12},
+		},
+		"a journal with only its header": {files: map[string]string{name: header}, want: []int{}},
+		"a last row that is not finished": {
+			files:  map[string]string{name: header + row(10, 3600, soon) + strings.TrimSuffix(row(10, 0, soon), ",0\n")},
+			reason: "ends in the middle of a row",
+		},
+		"a last row without its newline": {
+			files:  map[string]string{name: header + row(10, 3600, soon) + strings.TrimSuffix(row(11, 3600, soon), "\n")},
+			reason: "ends in the middle of a row",
+		},
+		"a journal without its header yet": {files: map[string]string{name: ""}, reason: "is empty"},
+		"no lease file":                    {files: map[string]string{"other.csv": header}, reason: "no lease file where its configuration says"},
+	} {
+		t.Run(title, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for file, content := range tc.files {
+				if err := os.WriteFile(filepath.Join(dir, file), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := time.Now().Unix()
+			s, err := leasefile.Read([]byte(`{"Dhcp4": {}}`), func(command []string, _ int) ([]byte, error) {
+				args := append([]string{podmanRun, "--rm", "-v", dir + ":" + leasefile.DataDir + ":ro,z", "--entrypoint", command[0], image}, command[1:]...)
+				cmd := exec.Command(k.podman, args...)
+				var stderr bytes.Buffer
+				cmd.Stderr = &stderr
+				out, err := cmd.Output()
+				if err != nil {
+					t.Fatalf("the lease file command failed in the image: %v\n%s", err, stderr.String())
+				}
+				return out, nil
+			})
+			if tc.reason != "" {
+				var u *leasefile.Unavailable
+				if s != nil || !errors.As(err, &u) || u.Settled || !strings.Contains(u.Reason, tc.reason) {
+					t.Fatalf("got %+v, %v; want the reading refused, to be read again, because it %q", s, err, tc.reason)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := []int{}
+			for last := 0; last < 256; last++ {
+				if _, ok := s.Leases[fmt.Sprintf("192.0.2.%d", last)]; ok {
+					got = append(got, last)
+				}
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) || len(s.Leases) != len(tc.want) {
+				t.Errorf("leases %v, want %v", got, tc.want)
+			}
+			// The clock is the container's, read after the files.
+			if after := time.Now().Unix(); s.Now < before || s.Now > after {
+				t.Errorf("the clock reading %d is not between %d and %d", s.Now, before, after)
+			}
+		})
+	}
 }
 
 // TestHAUpgradeAgainstKea upgrades a pair of real Kea servers that run the
@@ -1094,7 +1200,9 @@ func upgradeCleanupDuringInspection(t *testing.T, k keaContainers) {
 // Kea in the pod that would be left holding the leases restarted (its
 // container, not its pod: the lease file is still there). The files of the
 // two agree, but nothing in them shows that the restarted process takes part
-// in the pair, until a lease handed out after the restart is in both.
+// in the pair, until a lease handed out after the restart is in both. The
+// lease must be dated more than a minute after the restart, because the
+// date may come from the other server's clock.
 func upgradeLeaseHolderRestarted(t *testing.T, k keaContainers) {
 	p := newUpgradePair(t, k, "")
 	p.up(upgradeLeases)
@@ -1111,8 +1219,23 @@ func upgradeLeaseHolderRestarted(t *testing.T, k keaContainers) {
 	}
 	p.wantFiles(0)
 
-	// A client obtains a lease. Whichever server answers it tells the other.
+	// A client obtains a lease right away. Both servers record it, and it
+	// is too soon after the restart to show anything.
+	restarted := p.started(0)
 	p.obtain(60*time.Second, 300)
+	if since := time.Since(restarted); since > 50*time.Second {
+		t.Fatalf("the first lease after the restart took %s; the test needs it within a minute of the restart", since)
+	}
+	plan, seen = p.hold(3*time.Second, 2)
+	t.Logf("a lease %s after the restart: %s", time.Since(restarted).Round(time.Second), plan.Message)
+	if len(seen) != 1 || !strings.Contains(plan.Message, "not obtained more than 60 seconds after Kea in "+p.containerName(0)+" last started") {
+		t.Errorf("a lease obtained right after the restart: reasons %v, %s", seen, plan.Message)
+	}
+
+	// Another one, more than a minute after the restart. Whichever server
+	// answers it tells the other.
+	time.Sleep(time.Until(restarted.Add(62 * time.Second)))
+	p.obtain(60*time.Second, 301)
 	var cleared bool
 	for end := time.Now().Add(30 * time.Second); time.Now().Before(end) && !cleared; time.Sleep(300 * time.Millisecond) {
 		plan = p.decide()

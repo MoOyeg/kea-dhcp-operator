@@ -84,12 +84,12 @@ func Output(now int64, files map[string]string) []byte {
 // and listed after.
 func OutputWith(now int64, before Listing, files map[string]string, after Listing) []byte {
 	var b strings.Builder
-	fmt.Fprintf(&b, "kea-lease-files 1\nnow %d\n%s", now, before)
+	fmt.Fprintf(&b, "kea-lease-files 1\n%s", before)
 	for _, name := range []string{Completed, Previous, Copy, Current} {
 		if content, ok := files[name]; ok {
 			fmt.Fprintf(&b, "file %s %d\n%s\n", name, len(content), content)
 		}
 	}
-	fmt.Fprintf(&b, "files-end\n%s", after)
+	fmt.Fprintf(&b, "files-end\n%snow %d\n", after, now)
 	return []byte(b.String())
 }

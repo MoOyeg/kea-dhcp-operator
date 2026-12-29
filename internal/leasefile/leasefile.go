@@ -147,11 +147,12 @@ const (
 
 // InspectCommand is the command the operator runs in a Kea container to read
 // the lease files at path (from Location): the fixed script below, with the
-// path as its only argument. It prints the container's clock, the files that
-// exist with their inode, size and modification time, the bytes of each file
-// Kea would load, and the list of files once more. Kea keeps serving and
+// path as its only argument. It prints the files that exist with their inode,
+// size and modification time, the bytes of each file Kea would load, the list
+// of files once more, and then the container's clock. Kea keeps serving and
 // writing meanwhile; Parse uses the two lists to tell whether what was read
-// belongs together.
+// belongs together. The clock is read last, so that nothing the server wrote
+// into what was read is later than it.
 func InspectCommand(file string) []string {
 	return []string{"sh", "-c", inspectScript, "kea-lease-files", file}
 }
@@ -165,7 +166,6 @@ var inspectScript = strings.Join([]string{
 	`echo end`,
 	`}`,
 	`echo '` + magic + `'`,
-	`echo "now $(date +%s)"`,
 	`entries`,
 	`total=0`,
 	`for s in .completed .2 .1 ''; do`,
@@ -179,6 +179,7 @@ var inspectScript = strings.Join([]string{
 	`done`,
 	`echo files-end`,
 	`entries`,
+	`echo "now $(date +%s)"`,
 }, "\n")
 
 // Read reads the lease files of the server that was started with config: it
@@ -221,7 +222,8 @@ func (l Lease) CLTT() int64 { return int64(l.Expire) - int64(l.ValidLifetime) }
 
 // Snapshot is what a server's lease files say.
 type Snapshot struct {
-	// Now is the server's clock when the files were read.
+	// Now is the server's clock when the files had been read: nothing the
+	// server itself wrote into them is dated later.
 	Now int64
 	// Leases is the record each address ends up with.
 	Leases map[string]Lease
@@ -249,12 +251,6 @@ func Parse(out []byte) (*Snapshot, error) {
 	if line, ok := r.line(); !ok || line != magic {
 		return nil, unavailable("the lease files could not be listed")
 	}
-	line, ok := r.line()
-	nowText, isNow := strings.CutPrefix(line, "now ")
-	now, err := strconv.ParseInt(nowText, 10, 64)
-	if !ok || !isNow || err != nil || now <= 0 {
-		return nil, changed("no clock reading")
-	}
 	before, ok := r.entries()
 	if !ok {
 		return nil, changed("incomplete file list")
@@ -264,8 +260,14 @@ func Parse(out []byte) (*Snapshot, error) {
 		return nil, err
 	}
 	after, ok := r.entries()
-	if !ok || len(bytes.TrimSpace(r.rest)) != 0 {
+	if !ok {
 		return nil, changed("incomplete file list")
+	}
+	line, ok := r.line()
+	nowText, isNow := strings.CutPrefix(line, "now ")
+	now, err := strconv.ParseInt(nowText, 10, 64)
+	if !ok || !isNow || err != nil || now <= 0 || len(r.rest) != 0 {
+		return nil, changed("no clock reading")
 	}
 	if err := sameFiles(before, after, files); err != nil {
 		return nil, err
@@ -392,21 +394,20 @@ func (r *reader) files() (map[string][]byte, error) {
 // does: a row with a lifetime of 0 removes the address, any other row
 // replaces what the address had.
 func (s *Snapshot) replay(name string, data []byte) error {
+	// Kea writes the header when it creates a file and ends every row with a
+	// newline. A file without a header has just been created; one that does
+	// not end with a newline was read while a row was being appended, or was
+	// cut off when a server stopped. The unfinished row may be the renewal
+	// or the removal of a lease, so nothing is concluded from the rest: the
+	// files are read again at the next reconcile.
 	if len(data) == 0 {
-		return nil
+		return unavailable("lease file %s is empty: the server has not written its header yet", name)
 	}
 	lines := strings.Split(string(data), "\n")
-	if last := lines[len(lines)-1]; last != "" {
-		// The file does not end with a newline. Kea is in the middle of
-		// appending a row to the file it writes; anywhere else it is damage.
-		if name != current {
-			return unavailable("lease file %s ends in the middle of a row", name)
-		}
+	if lines[len(lines)-1] != "" {
+		return unavailable("lease file %s ends in the middle of a row: the server was writing it, or stopped while it did", name)
 	}
 	lines = lines[:len(lines)-1]
-	if len(lines) == 0 {
-		return nil
-	}
 	col := map[string]int{}
 	header := strings.Split(lines[0], ",")
 	for i, c := range header {
@@ -433,7 +434,8 @@ func (s *Snapshot) replay(name string, data []byte) error {
 		if err != nil {
 			return bad("valid_lifetime")
 		}
-		expire, err := strconv.ParseUint(f[col["expire"]], 10, 64)
+		// A time: seconds since the epoch, which a signed clock can hold.
+		expire, err := strconv.ParseUint(f[col["expire"]], 10, 63)
 		if err != nil {
 			return bad("expire")
 		}
@@ -477,46 +479,65 @@ func (s *Snapshot) Kept() int {
 }
 
 // MissingFrom returns the addresses of the leases of s that a rolling update
-// must not lose and that holder does not hold: holder has no record of the
-// address, has it for another client, in another state or subnet, or with an
-// earlier expiry. Read s before holder: a lease renewed between the two
-// readings then shows with a later expiry in holder, which is fine, while
-// the other order would report it missing.
-func (s *Snapshot) MissingFrom(holder *Snapshot) []string {
-	var missing []netip.Addr
+// must not lose and that holder does not hold, and of how many leases they
+// are. The two servers' clocks may differ, and the client's lease runs until
+// the later of the two says it is over: a lease of s counts until it has
+// expired by both clocks. Holder holds it when it records the address for
+// the same client, in the same state and subnet, with an expiry at least as
+// late, and the record has not expired by holder's own clock, by which
+// holder decides whether to give the address to someone else. expired is how
+// many of the missing leases holder records but takes for over.
+//
+// Read s before holder: a lease renewed between the two readings then shows
+// with a later expiry in holder, which is fine, while the other order would
+// report it missing.
+func (s *Snapshot) MissingFrom(holder *Snapshot) (missing []string, expired, of int) {
+	var addrs []netip.Addr
 	for _, l := range s.Leases {
-		if !l.kept(s.Now) {
+		if !l.kept(min(s.Now, holder.Now)) {
 			continue
 		}
+		of++
 		h, ok := holder.Leases[l.Address]
-		if ok && h.HWAddr == l.HWAddr && h.ClientID == l.ClientID && h.State == l.State && h.SubnetID == l.SubnetID && h.Expire >= l.Expire {
+		same := ok && h.HWAddr == l.HWAddr && h.ClientID == l.ClientID && h.State == l.State && h.SubnetID == l.SubnetID && h.Expire >= l.Expire
+		if same && h.kept(holder.Now) {
 			continue
 		}
-		missing = append(missing, netip.MustParseAddr(l.Address))
+		if same {
+			expired++
+		}
+		addrs = append(addrs, netip.MustParseAddr(l.Address))
 	}
-	if len(missing) == 0 {
-		return nil
+	if len(addrs) == 0 {
+		return nil, 0, of
 	}
-	sort.Slice(missing, func(i, j int) bool { return missing[i].Less(missing[j]) })
-	out := make([]string, len(missing))
-	for i, a := range missing {
-		out[i] = a.String()
+	sort.Slice(addrs, func(i, j int) bool { return addrs[i].Less(addrs[j]) })
+	missing = make([]string, len(addrs))
+	for i, a := range addrs {
+		missing[i] = a.String()
 	}
-	return out
+	return missing, expired, of
 }
 
-// NewestShared returns the latest time at which a client obtained or renewed
-// a lease that both snapshots record identically, and false when there is
-// none. Such a record reached both servers: one of them served the client
-// and told the other, or one fetched it from the other.
-func (s *Snapshot) NewestShared(other *Snapshot) (int64, bool) {
-	newest, found := int64(0), false
+// NewestShared returns the lease a client obtained or renewed last among
+// those that both snapshots record identically and that neither server has
+// let expire by its own clock, and false when there is none. Such a record
+// reached both servers: one of them served the client and told the other,
+// or one fetched it from the other. A lease that has expired on either
+// server is history there, not a lease the two hold in common.
+func (s *Snapshot) NewestShared(other *Snapshot) (Lease, bool) {
+	var newest Lease
+	found := false
 	for _, l := range s.Leases {
-		if l.State != StateDefault {
+		if l.State != StateDefault || !l.kept(s.Now) {
 			continue
 		}
-		if o, ok := other.Leases[l.Address]; ok && o == l && (!found || l.CLTT() > newest) {
-			newest, found = l.CLTT(), true
+		o, ok := other.Leases[l.Address]
+		if !ok || o != l || !o.kept(other.Now) {
+			continue
+		}
+		if !found || l.CLTT() > newest.CLTT() || (l.CLTT() == newest.CLTT() && l.Address < newest.Address) {
+			newest, found = l, true
 		}
 	}
 	return newest, found

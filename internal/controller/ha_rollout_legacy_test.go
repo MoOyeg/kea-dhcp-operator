@@ -484,6 +484,10 @@ func TestLegacyUpgradeCleanupDuringInspection(t *testing.T) {
 	w.finish(pod0, pod1)
 }
 
+// noCommonLease is what the condition says of a pair whose lease files show
+// no lease that both servers hold.
+const noCommonLease = "record no unexpired lease in common"
+
 // What rules the lease files out as evidence keeps both pods, says so, and
 // leaves the approval as the way through.
 func TestLegacyUpgradeWithoutUsableLeaseFiles(t *testing.T) {
@@ -499,6 +503,9 @@ func TestLegacyUpgradeWithoutUsableLeaseFiles(t *testing.T) {
 		// atOnce: reported as blocked without the grace period.
 		atOnce bool
 		says   string
+		// later is what is said hours on, when no client has come and
+		// every lease has run out; "" for the same.
+		later string
 	}{
 		"persistence disabled": {setup: withLeaseDatabase(`{"type": "memfile", "persist": false}`), atOnce: true,
 			says: "lease-database.persist is false"},
@@ -518,8 +525,8 @@ func TestLegacyUpgradeWithoutUsableLeaseFiles(t *testing.T) {
 			w.kea[w.podName(1)].inspect = func(now int64) ([]byte, error) { return lt.Output(now, map[string]string{}), nil }
 		}},
 		"lease files too large to read": {says: "more than the 16777216 the operator reads", setup: func(w *rolloutWorld) {
-			w.kea[w.podName(0)].inspect = func(now int64) ([]byte, error) {
-				return []byte(fmt.Sprintf("kea-lease-files 1\nnow %d\nentry current 1 99999999 1\nend\ntoo-large 99999999\n", now)), nil
+			w.kea[w.podName(0)].inspect = func(int64) ([]byte, error) {
+				return []byte("kea-lease-files 1\nentry current 1 99999999 1\nend\ntoo-large 99999999\n"), nil
 			}
 		}},
 		"a row that cannot be read": {says: "row 3 of lease file current cannot be read", setup: func(w *rolloutWorld) {
@@ -537,16 +544,42 @@ func TestLegacyUpgradeWithoutUsableLeaseFiles(t *testing.T) {
 		"the pod has no shell tools": {says: "could not be listed", setup: func(w *rolloutWorld) {
 			w.kea[w.podName(1)].inspect = func(int64) ([]byte, error) { return []byte("sh: stat: not found\n"), nil }
 		}},
-		"no client for a long time": {says: "more than 10m0s", setup: func(w *rolloutWorld) { w.quiet, w.noClients = 45*time.Minute, true }},
-		"no leases": {says: "record no lease in common", setup: func(w *rolloutWorld) {
+		"no client for a long time": {says: "more than 10m0s", later: noCommonLease,
+			setup: func(w *rolloutWorld) { w.quiet, w.noClients = 45*time.Minute, true }},
+		"no leases": {says: noCommonLease, setup: func(w *rolloutWorld) {
 			for _, k := range w.kea {
 				k.leases = 0
 			}
 		}},
-		"Kea in the pod that stays restarted since the last lease": {says: "before Kea in ha-test-dhcp4-0 last started", setup: func(w *rolloutWorld) {
+		"Kea in the pod that stays restarted since the last lease": {says: "not obtained more than 60 seconds after Kea in ha-test-dhcp4-0 last started", later: noCommonLease, setup: func(w *rolloutWorld) {
 			w.kea[w.podName(0)].started = w.now.Add(-10 * time.Second)
 			w.noClients = true
 			w.settle()
+		}},
+		// Dates and leases that no longer run. Both servers record the same
+		// rows in each of these.
+		"the newest common lease is dated an hour ahead": {says: "is dated 1h0m0s after the clocks of both pods", setup: func(w *rolloutWorld) {
+			for _, k := range w.kea {
+				k.rows = func(now int64) []string {
+					rows := w.leaseRows(&simKea{leases: testLeases - 1}, now)
+					return append(rows, lt.Row("192.0.2.90", 90, 3600, now+3600+3600))
+				}
+			}
+		}},
+		"the only common lease ended a minute ago": {says: noCommonLease, setup: func(w *rolloutWorld) {
+			for _, k := range w.kea {
+				k.leases = 0
+				k.rows = func(now int64) []string { return []string{lt.Row("192.0.2.90", 90, 300, now-60)} }
+			}
+		}},
+		"the last row of a lease file is not finished": {says: "lease file current ends in the middle of a row", setup: func(w *rolloutWorld) {
+			k := w.kea[w.podName(0)]
+			k.inspect = func(now int64) ([]byte, error) {
+				// What is cut off is the renewal of the lease before it.
+				rows := w.leaseRows(k, now)
+				file := lt.File(rows...) + strings.TrimSuffix(lt.Row("192.0.2.10", 0, 3600, now+3600), ",0")
+				return lt.Output(now, map[string]string{lt.Current: file}), nil
+			}
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -563,6 +596,9 @@ func TestLegacyUpgradeWithoutUsableLeaseFiles(t *testing.T) {
 			w.wantCondition(status, harollout.ReasonLeaseHolderNotConfirmed, tc.says)
 			w.pass(rolloutWaitGrace + time.Second)
 			w.hold(10, 2, pod0, pod1)
+			if tc.later != "" {
+				tc.says = tc.later
+			}
 			w.wantCondition(condTrue, harollout.ReasonLeaseHolderNotConfirmed, tc.says, resources.ApproveLeaseLossAnnotation, "export them first")
 			w.wantLeases(leases, leases)
 
@@ -573,6 +609,146 @@ func TestLegacyUpgradeWithoutUsableLeaseFiles(t *testing.T) {
 			}
 			w.wantCondition(condFalse, harollout.ReasonNoRollout)
 		})
+	}
+}
+
+// ahead answers the lease file inspection of a server whose clock is d
+// ahead of the other pod's, with the rows the pair has.
+func (w *rolloutWorld) ahead(k *simKea, d time.Duration) {
+	k.inspect = func(now int64) ([]byte, error) {
+		return lt.Output(now+int64(d/time.Second), map[string]string{lt.Current: lt.File(w.leaseRows(k, now)...)}), nil
+	}
+}
+
+// ending gives both servers the pair's leases, one of which was obtained a
+// minute ago and one of which has left seconds to run at the time w.now.
+func (w *rolloutWorld) ending(left time.Duration) {
+	until := w.now.Add(left).Unix()
+	for _, k := range w.kea {
+		k.rows = func(now int64) []string {
+			rows := w.leaseRows(&simKea{leases: testLeases - 1}, now)
+			return append(rows, lt.Row("192.0.2.80", 80, 3600, until), lt.Row("192.0.2.81", 81, 3600, now-60+3600))
+		}
+	}
+}
+
+// A lease with 30 seconds left by the clock of the pod that leaves is over
+// by the clock of the pod that stays, which is 50 seconds ahead: that pod
+// would give the address to another client. Neither step replaces a pod on
+// it. When the lease is over on both, the rollout goes on by itself.
+func TestLegacyUpgradeHolderClockAhead(t *testing.T) {
+	t.Run("first step", func(t *testing.T) {
+		w := newLegacyWorld(t)
+		pod0, pod1 := w.uid(0), w.uid(1)
+		w.ending(30 * time.Second)
+		w.ahead(w.kea[w.podName(0)], 50*time.Second)
+		w.approveRestart()
+		for i := 0; i < 4; i++ {
+			w.step()
+			w.pass(5 * time.Second)
+		}
+		if w.uid(0) != pod0 || w.uid(1) != pod1 || w.partition() != 2 {
+			t.Fatalf("partition %d, pods replaced %t %t: %s", w.partition(), w.uid(0) != pod0, w.uid(1) != pod1, w.condition().Message)
+		}
+		w.wantCondition(condFalse, harollout.ReasonLeaseHolderNotConfirmed,
+			"no matching record for 1 of the 26 leases", "(for example 192.0.2.80)", "ha-test-dhcp4-0 records them, but by its own clock they have expired")
+
+		// 30 seconds after the test began the lease is over on both.
+		w.pass(11 * time.Second)
+		w.step()
+		if p := w.partition(); p != 1 {
+			t.Fatalf("partition %d once the lease is over on both: %s", p, w.condition().Message)
+		}
+		w.wantCondition(condFalse, harollout.ReasonInProgress, "records all 25 leases")
+		for _, k := range w.kea {
+			k.rows, k.inspect = nil, nil
+		}
+		w.finish(pod0, pod1)
+	})
+	t.Run("second step", func(t *testing.T) {
+		w := newLegacyWorld(t)
+		pod0, pod1 := w.uid(0), w.uid(1)
+		w.approveRestart()
+		w.steps(3)
+		if w.partition() != 1 || w.uid(1) == pod1 || w.kea[w.podName(1)] == nil || w.kea[w.podName(1)].legacy {
+			t.Fatalf("the first step did not replace pod 1: partition %d, %s", w.partition(), w.condition().Message)
+		}
+		replacement := w.uid(1)
+		w.ending(30 * time.Second)
+		w.ahead(w.kea[w.podName(1)], 50*time.Second)
+		for i := 0; i < 4; i++ {
+			w.step()
+			w.pass(5 * time.Second)
+		}
+		if w.uid(0) != pod0 || w.uid(1) != replacement || w.partition() != 1 {
+			t.Fatalf("partition %d, pods replaced %t %t: %s", w.partition(), w.uid(0) != pod0, w.uid(1) != replacement, w.condition().Message)
+		}
+		w.wantCondition(condFalse, harollout.ReasonLeaseHolderNotConfirmed,
+			"(for example 192.0.2.80)", "ha-test-dhcp4-1 records them, but by its own clock they have expired")
+		if msg := w.condition().Message; strings.Contains(msg, "Delete pod") {
+			t.Errorf("the message asks for a pod to be deleted, which would not help: %s", msg)
+		}
+
+		w.pass(11 * time.Second)
+		w.step()
+		if p := w.partition(); p != 0 {
+			t.Fatalf("partition %d once the lease is over on both: %s", p, w.condition().Message)
+		}
+		for _, k := range w.kea {
+			k.rows, k.inspect = nil, nil
+		}
+		w.finish(pod0, pod1)
+	})
+}
+
+// A lease file whose last row is not finished is not read around: the row
+// may renew or remove a lease. The files are read again at the next
+// reconcile, and the rollout goes on when they are whole. Both steps.
+func TestLegacyUpgradeUnfinishedRow(t *testing.T) {
+	unfinished := func(w *rolloutWorld, k *simKea) {
+		k.inspect = func(now int64) ([]byte, error) {
+			file := lt.File(w.leaseRows(k, now)...) + strings.TrimSuffix(lt.Row("192.0.2.10", 0, 0, now-1), ",0")
+			return lt.Output(now, map[string]string{lt.Current: file}), nil
+		}
+	}
+	w := newLegacyWorld(t)
+	pod0, pod1 := w.uid(0), w.uid(1)
+	for _, ordinal := range []int{1, 0} {
+		w.kea[w.podName(ordinal)].inspect = nil
+		unfinished(w, w.kea[w.podName(ordinal)])
+		if ordinal == 1 {
+			w.approveRestart()
+		}
+		w.steps(3)
+		if w.uid(0) != pod0 || w.uid(1) != pod1 || w.partition() != 2 {
+			t.Fatalf("pod %d's file unfinished: partition %d, pods replaced %t %t: %s", ordinal, w.partition(), w.uid(0) != pod0, w.uid(1) != pod1, w.condition().Message)
+		}
+		w.wantCondition(condFalse, harollout.ReasonLeaseHolderNotConfirmed, "The lease files of "+w.podName(ordinal)+" show nothing",
+			"lease file current ends in the middle of a row")
+		w.kea[w.podName(ordinal)].inspect = nil
+	}
+
+	// Whole again: the first step is cleared at the next reconcile.
+	w.reconcile()
+	if w.partition() != 1 {
+		t.Fatalf("the first step with whole files: partition %d: %s", w.partition(), w.condition().Message)
+	}
+
+	// Second step: the file of the legacy pod, then that of the replacement.
+	for _, ordinal := range []int{0, 1} {
+		unfinished(w, w.kea[w.podName(ordinal)])
+		w.steps(3)
+		if w.uid(0) != pod0 || w.uid(1) == pod1 || w.partition() != 1 {
+			t.Fatalf("second step, pod %d's file unfinished: partition %d, pods replaced %t %t: %s",
+				ordinal, w.partition(), w.uid(0) != pod0, w.uid(1) != pod1, w.condition().Message)
+		}
+		w.wantCondition(condFalse, harollout.ReasonLeaseHolderNotConfirmed, "The lease files of "+w.podName(ordinal)+" show nothing",
+			"lease file current ends in the middle of a row")
+		w.kea[w.podName(ordinal)].inspect = nil
+	}
+	w.finish(pod0, pod1)
+	if got := w.warnings(); len(got) != 0 {
+		t.Errorf("warnings for files that were whole at the next reading: %v", got)
 	}
 }
 

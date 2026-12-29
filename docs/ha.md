@@ -373,9 +373,13 @@ The condition is `False` with the reason `RolloutInProgress` while a rollout goe
 
 Pods rendered before template revision 6 (v0.0.40 and earlier) have no probe control socket, so the operator cannot ask them for their HA state or their leases. For the one rollout that replaces them, it reads what each server wrote instead. In each such pod it runs two fixed commands: `cat` of the configuration the server was started with, and a script that prints the server's lease files. Neither talks to Kea or changes anything.
 
+This comparison of lease records applies only to that rollout, while a pod of an earlier release is still there. Every other rollout, from one revision-6 template to the next, asks both servers and compares their lease counts, as described above.
+
 **What is read.** The lease file is the one the running configuration names (`lease-database.name`, by default `kea-leases4.csv`), together with the files Kea's lease file cleanup keeps beside it (`.completed`, `.2`, `.1`). The operator replays them as Kea does when it starts: in Kea's order, a later row for an address replaces an earlier one, and a row with a lifetime of zero removes the lease. The result is the set of leases, not a number of rows; renewals, released and expired leases, and rows a cleanup has not yet removed do not count. Two servers agree on a lease when both record it for the same address, hardware address, client identifier, subnet and state, and the server that stays records an expiry at least as late.
 
-A reading is refused rather than interpreted when the files changed while they were read (a cleanup moved them), when a row other than the unfinished last row of the current file cannot be read, or when the files are larger than 16 MiB. The operator reads again at the next reconcile.
+A reading is refused rather than interpreted when the files changed while they were read (a cleanup moved them), when a row cannot be read, when a file ends in the middle of a row or has no header yet (the server was writing it), or when the files are larger than 16 MiB. An unfinished row is not skipped: it may renew or remove a lease. The operator reads again at the next reconcile.
+
+The pod's clock is read after its files. The two pods' clocks may differ, so a lease of the pod to be replaced counts until both clocks say it is over, and it counts as held by the pod that stays only while it has not expired by that pod's own clock.
 
 **First step: both pods are of the earlier release.** The pod with the highest ordinal is replaced only when all of this holds:
 
@@ -383,13 +387,13 @@ A reading is refused rather than interpreted when the files changed while they w
 |---|---|
 | The configuration the other pod runs with has the HA settings of the new template (mode, peer names, roles, listener scheme and port, TLS and authentication). | The replacement can synchronize with it. |
 | Kea is running in the other pod. | It is there to synchronize from. |
-| The other pod's lease files record every unexpired lease in the files of the pod to be replaced. | Nothing is held only by the pod that leaves. Equal counts with different leases do not pass. |
-| The newest lease the two record identically was obtained or renewed after Kea last started in the other pod, and no more than 10 minutes ago. | That Kea process took part in the pair that recently: it either answered that client or accepted the lease from its partner. Agreement that dates from before a restart, or from before the pods lost each other, does not pass. |
+| The other pod's lease files record every lease in the files of the pod to be replaced that has not expired by both clocks, and none of those records has expired by the other pod's own clock. | Nothing is held only by the pod that leaves. Equal counts with different leases do not pass. A lease that still runs for its client but is over by the clock of the pod that stays does not pass either: that pod would give the address away. |
+| Among the leases the two record identically and neither has let expire, the newest was obtained or renewed no more than 10 minutes ago, more than 60 seconds after Kea last started in the other pod, and is not dated after both pods' clocks. | That Kea process took part in the pair that recently: it either answered that client or accepted the lease from its partner. Agreement that dates from before a restart, or from before the pods lost each other, does not pass. Neither does an expired lease, or a lease dated in the future, which was written before a clock was set back. The 60 seconds allow for the date having come from the other pod's clock. |
 | The two pods' clocks are within 60 seconds. | Kea has not stopped replicating because of clock skew. |
 
 A pair whose clients are quiet waits until one of them obtains or renews a lease that Kea writes down. Kea does not write a renewal that comes in the first quarter of a lease's lifetime (`cache-threshold`); clients normally renew at half.
 
-**Second step: the remaining pod of the earlier release.** The replacement answers, so it is asked: it must serve in the pair's normal state and see its partner in that state, and its lease files must record every unexpired lease in the files of the pod to be replaced. A replacement that reached the normal state without fetching the leases, which Kea allows after the two served apart, is reported as `ReplacementMissingLeases` and the earlier pod stays.
+**Second step: the remaining pod of the earlier release.** The replacement answers, so it is asked: it must serve in the pair's normal state and see its partner in that state, and its lease files must record every unexpired lease in the files of the pod to be replaced, none of them expired by the replacement's own clock. The two pods' clocks must be within 60 seconds here too. A replacement that reached the normal state without fetching the leases, which Kea allows after the two served apart, is reported as `ReplacementMissingLeases` and the earlier pod stays.
 
 **When the files do not show it.** Nothing is replaced, and `RolloutBlocked=True` says why. The operator does not guess in any of these cases:
 
@@ -398,7 +402,7 @@ A pair whose clients are quiet waits until one of them obtains or renews a lease
 | `persist` is `false`, the lease backend's file is outside `/var/lib/kea`, or `sanity-checks.lease-checks` makes Kea change leases as it loads them | At once: the files can never show it. |
 | The operator may not exec into the pods | At once; see [RBAC](health.md#rbac). |
 | The files could not be read in one piece, or a pod's configuration could not be read | After two minutes, and read again at every reconcile. |
-| A lease is missing from the pod that stays, the pods' newest common lease is too old or older than a restart, or the clocks differ | After two minutes; the message names an address or the age. |
+| A lease is missing from the pod that stays or has expired by its clock, the pods have no unexpired lease in common, their newest common lease is too old, dated in the future or not clearly newer than a restart, or the clocks differ | After two minutes; the message names an address or the age. |
 | The pod that would stay is itself a replacement of this rollout, or is down | After two minutes. A replacement is not replaced again on the word of a pod that cannot be asked. |
 
 The way out is the one that applied to every template change before revision 6: export the leases from one pod, approve the rollout with the `kea.openshift.io/approve-lease-loss` value the condition names, and import them into each new pod, as described in [Preserving memfile leases](#preserving-memfile-leases). Restoring what the message names (communication between the pods, a client renewal) lets the rollout go on without that.
@@ -407,6 +411,8 @@ The way out is the one that applied to every template change before revision 6: 
 
 - The newest common lease shows that the server that stays took part in the pair up to 10 minutes ago, not that it answers clients now. A server that stopped working since, with no client activity to show it, still passes the first step. The replacement then cannot join it, the rollout stops before the second pod with `ReplacementNotJoined` or `ReplacementIsolated`, and the lease files of the remaining pod stay where they are.
 - Leases changed in a server's memory without a row in its file (a failed write, a full volume) are not seen.
+- Dates are taken as the servers wrote them. A lease written while both servers' clocks were ahead looks newer than it is once the clocks have been corrected and that time has passed.
+- A pair without an unexpired lease in common has nothing to show, and waits for a client.
 - A lease given out after the files were read and before the pod is deleted, in the second or so between, relies on Kea's own replication to the pod that stays.
 
 ### Changes the peers must make together
