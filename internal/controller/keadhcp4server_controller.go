@@ -197,6 +197,9 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	pp.configFromSecret = credValues != nil
 	pp.templateHold = decideTemplateHold(existing, server, server.Status.ObservedGeneration, durable, hashes, rollout.stamp)
 	pp.existing = existing
+	if plan != nil {
+		pp.haConfigs = plan.configs
+	}
 	reportRestartPending(&server.Status.Conditions, pp.templateHold)
 
 	// Resolve Stork agent sidecar params (if enabled).
@@ -262,6 +265,8 @@ type dhcp4PodParams struct {
 	// configFromSecret mounts the operator-owned configuration Secret, which
 	// holds the rendered credentials, instead of the ConfigMap.
 	configFromSecret bool
+	// haConfigs are the configurations rendered for the HA ordinals.
+	haConfigs [][]byte
 }
 
 // resolveDhcp4PodParams extracts common pod parameters from the CR spec.
@@ -464,7 +469,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 	// Last, on the pod template as it will be stored: how far a rolling
 	// update of it may go.
 	rollout, err := planHARollout(ctx, instanceCollector{reader: r.reader(), exec: r.Exec, now: time.Now}, server,
-		server.Spec.HighAvailability, component, sts, pp.existing, durable)
+		server.Spec.HighAvailability, component, sts, pp.existing, durable, pp.haConfigs)
 	if err != nil {
 		return readyReplicas, rollout, fmt.Errorf("planning the rolling update: %w", err)
 	}

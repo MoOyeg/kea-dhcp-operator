@@ -117,6 +117,17 @@ type restPodExecutor struct {
 }
 
 func (e *restPodExecutor) Exec(ctx context.Context, namespace, pod, container string, command []string) ([]byte, error) {
+	return e.ExecUpTo(ctx, namespace, pod, container, command, maxExecOutput)
+}
+
+// largeOutputExecutor is a PodExecutor that can return more than
+// maxExecOutput of a command's standard output.
+type largeOutputExecutor interface {
+	ExecUpTo(ctx context.Context, namespace, pod, container string, command []string, max int) ([]byte, error)
+}
+
+// ExecUpTo is Exec keeping up to max bytes of standard output.
+func (e *restPodExecutor) ExecUpTo(ctx context.Context, namespace, pod, container string, command []string, max int) ([]byte, error) {
 	req := e.client.Post().Resource("pods").Namespace(namespace).Name(pod).SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{Container: container, Command: command, Stdout: true, Stderr: true},
 			scheme.ParameterCodec)
@@ -134,7 +145,7 @@ func (e *restPodExecutor) Exec(ctx context.Context, namespace, pod, container st
 	if err != nil {
 		return nil, err
 	}
-	stdout, stderr := &cappedBuffer{max: maxExecOutput}, &cappedBuffer{max: maxMessage}
+	stdout, stderr := &cappedBuffer{max: max}, &cappedBuffer{max: maxMessage}
 	if err := exec.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: stdout, Stderr: stderr}); err != nil {
 		if s := strings.TrimSpace(stderr.String()); s != "" {
 			return nil, fmt.Errorf("%w: %s", err, s)
