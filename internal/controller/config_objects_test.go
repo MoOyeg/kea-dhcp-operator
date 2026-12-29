@@ -205,6 +205,13 @@ func TestUpgradeLeavesHeldConfigurationObjectsAlone(t *testing.T) {
 			if len(deleted) != 0 {
 				t.Errorf("repeated reconciles of a held workload removed %v", deleted)
 			}
+			kept := workload.DeepCopyObject().(client.Object)
+			if err := c.Get(ctx, client.ObjectKeyFromObject(workload), kept); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(podTemplate(kept), held) {
+				t.Fatal("the upgrade changed the pod template of a held workload, which restarts its pods")
+			}
 
 			// Approving the restart applies this release's template, which
 			// mounts the staged objects only.
@@ -244,14 +251,14 @@ func TestUpgradeLeavesHeldConfigurationObjectsAlone(t *testing.T) {
 
 // credentialHoldServer is a memfile server with a hosts database whose
 // credential Secret holds firstPassword, reconciled once.
-func credentialHoldServer(t *testing.T, ha bool, deleted *[]string, extra ...client.Object) (*KeaDhcp4ServerReconciler, client.Client) {
+func credentialHoldServer(t *testing.T, ha bool, deleted *[]string) (*KeaDhcp4ServerReconciler, client.Client) {
 	t.Helper()
 	server := standaloneDhcp4Server()
 	if ha {
 		server = haDhcp4Server(2)
 	}
 	funcs := countingDeletes(deleted)
-	objs := append([]client.Object{memfileWithHostsDB(server), credSecret(testCredSecret, "uid-1", firstPassword)}, extra...)
+	objs := []client.Object{memfileWithHostsDB(server), credSecret(testCredSecret, "uid-1", firstPassword)}
 	r, c := newDhcp4Reconciler(t, &funcs, objs...)
 	if err := reconcileDhcp4(r); err != nil {
 		t.Fatal(err)
@@ -618,8 +625,8 @@ func TestConfigCleanupNeedsThePodList(t *testing.T) {
 
 // The DHCPv6 server gets the same treatment: a held rotation leaves the
 // mounted Secret alone, and approval moves the pods to the staged one.
-func TestDhcp6HeldCredentialRotationKeepsMountedSecret(t *testing.T) {
-	ctx := context.Background()
+func dhcp6CredentialHoldServer(t *testing.T) (*KeaDhcp6ServerReconciler, client.Client, *keav1alpha1.KeaDhcp6Server) {
+	t.Helper()
 	persist := true
 	server := &keav1alpha1.KeaDhcp6Server{
 		ObjectMeta: metav1.ObjectMeta{Name: testDhcp4CR, Namespace: testNamespaceDefault, UID: "uid-v6"},
@@ -632,7 +639,12 @@ func TestDhcp6HeldCredentialRotationKeepsMountedSecret(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(controllerTestScheme(t)).WithStatusSubresource(&keav1alpha1.KeaDhcp6Server{}).
 		WithObjects(server, credSecret(testCredSecret, "uid-1", firstPassword)).Build()
-	r := &KeaDhcp6ServerReconciler{Client: c, Scheme: c.Scheme(), Recorder: record.NewFakeRecorder(100)}
+	return &KeaDhcp6ServerReconciler{Client: c, Scheme: c.Scheme(), Recorder: record.NewFakeRecorder(100)}, c, server
+}
+
+func TestDhcp6HeldCredentialRotationKeepsMountedSecret(t *testing.T) {
+	ctx := context.Background()
+	r, c, server := dhcp6CredentialHoldServer(t)
 	mounted := func() (string, string) {
 		t.Helper()
 		if err := reconcileWith(r, testDhcp4CR); err != nil {
@@ -678,7 +690,156 @@ func TestDhcp6HeldCredentialRotationKeepsMountedSecret(t *testing.T) {
 	if exists(t, c, &corev1.Secret{}, first) {
 		t.Error("the Secret of the previous credentials was not removed after its last user went away")
 	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(server), got); err != nil {
+		t.Fatal(err)
+	}
 	if got.Status.ConfigMapRef == resources.ConfigMapName(testDhcp4CR, resources.ComponentDhcp6) || !exists(t, c, &corev1.ConfigMap{}, got.Status.ConfigMapRef) {
 		t.Errorf("status.configMapRef %q does not name the rendered ConfigMap", got.Status.ConfigMapRef)
+	}
+}
+
+// heldConfigMissing returns the pending condition condType when it reports
+// that the held pods mount configuration that no longer exists.
+func heldConfigMissing(conditions []keav1alpha1.ConditionStatus, condType, object string) bool {
+	cond := findCondition(conditions, condType)
+	return cond != nil && cond.Status == condTrue && cond.Reason == reasonHeldConfigMissing && strings.Contains(cond.Message, object)
+}
+
+// The operator cannot write again what held pods mount: the Secret of
+// credentials it no longer has, or the objects of an earlier release. When
+// one of them is deleted the running pods are left alone, the pending
+// condition says that they cannot be replaced, and approving the restart
+// moves them to objects that exist.
+func TestMissingHeldSecretIsReported(t *testing.T) {
+	for _, ha := range []bool{false, true} {
+		name := subtestStandalone
+		if ha {
+			name = "ha"
+		}
+		t.Run(name, func(t *testing.T) {
+			var deleted []string
+			r, c := credentialHoldServer(t, ha, &deleted)
+			rotateSecret(t, c, secondPassword)
+			if err := reconcileDhcp4(r); err != nil {
+				t.Fatal(err)
+			}
+			pending := pendingCredentials(t, c)
+			if cond := conditionOf(getDhcp4(t, c), keav1alpha1.ConditionTypeCredentialsRolloutPending); cond.Reason == reasonHeldConfigMissing {
+				t.Fatalf("a hold whose Secrets exist reports %+v", cond)
+			}
+			_, _, tmpl := workloadState(t, c, ha)
+			_, mounted := configVolumeSources(&tmpl)
+			removeSecret(t, c, mounted[0])
+			drainWarnings(r.Recorder.(*record.FakeRecorder))
+			for range 3 {
+				if err := reconcileDhcp4(r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var announced []string
+			for _, e := range drainWarnings(r.Recorder.(*record.FakeRecorder)) {
+				if strings.Contains(e, reasonHeldConfigMissing) {
+					announced = append(announced, e)
+				}
+			}
+			if len(announced) != 1 || !strings.Contains(announced[0], mounted[0]) {
+				t.Errorf("warning events over three reconciles = %q, want one naming %s", announced, mounted[0])
+			}
+			if !heldConfigMissing(getDhcp4(t, c).Status.Conditions, keav1alpha1.ConditionTypeCredentialsRolloutPending, "Secret "+mounted[0]) {
+				t.Errorf("CredentialsRolloutPending = %+v, want it to report the missing Secret %s",
+					conditionOf(getDhcp4(t, c), keav1alpha1.ConditionTypeCredentialsRolloutPending), mounted[0])
+			}
+			if pendingCredentials(t, c) != pending {
+				t.Error("the report lost the approval annotation of the pending revision")
+			}
+			if _, _, after := workloadState(t, c, ha); !reflect.DeepEqual(tmpl, after) {
+				t.Fatal("a missing Secret restarted the held pods without approval")
+			}
+
+			updateDhcp4Spec(t, c, func(s *keav1alpha1.KeaDhcp4Server) {
+				s.Annotations = map[string]string{resources.ApproveCredentialRolloutAnnotation: pending}
+			})
+			if err := reconcileDhcp4(r); err != nil {
+				t.Fatal(err)
+			}
+			_, _, rolled := workloadState(t, c, ha)
+			_, nowMounted := configVolumeSources(&rolled)
+			if len(nowMounted) != len(mounted) || !secretsHold(t, c, nowMounted, secondPassword) {
+				t.Errorf("after approval the pods mount %v, want Secrets that exist with the second credentials", nowMounted)
+			}
+			if cond := conditionOf(getDhcp4(t, c), keav1alpha1.ConditionTypeCredentialsRolloutPending); cond == nil || cond.Status != condFalse {
+				t.Errorf("CredentialsRolloutPending = %+v, want False after the approved rollout", cond)
+			}
+		})
+	}
+}
+
+// The same for the fixed-name Secret of an earlier release whose template is
+// held: it is not written again, and the hold reports it.
+func TestMissingLegacySecretIsReported(t *testing.T) {
+	t.Run(subtestStandalone, func(t *testing.T) {
+		var deleted []string
+		r, c := credentialHoldServer(t, false, &deleted)
+		legacyTmpl := asRevision5(t, c)
+		legacySecret := resources.ConfigSecretName(testDhcp4CR, testComponent4)
+		if err := reconcileDhcp4(r); err != nil {
+			t.Fatal(err)
+		}
+		if cond := conditionOf(getDhcp4(t, c), keav1alpha1.ConditionTypeRestartPending); cond == nil || cond.Status != condTrue || cond.Reason == reasonHeldConfigMissing {
+			t.Fatalf("RestartPending = %+v, want a plain hold", cond)
+		}
+		removeSecret(t, c, legacySecret)
+		if err := reconcileDhcp4(r); err != nil {
+			t.Fatal(err)
+		}
+		if !heldConfigMissing(getDhcp4(t, c).Status.Conditions, keav1alpha1.ConditionTypeRestartPending, "Secret "+legacySecret) {
+			t.Errorf("RestartPending = %+v, want it to report the missing Secret %s",
+				conditionOf(getDhcp4(t, c), keav1alpha1.ConditionTypeRestartPending), legacySecret)
+		}
+		if exists(t, c, &corev1.Secret{}, legacySecret) {
+			t.Error("the operator wrote the fixed-name Secret of the earlier release again")
+		}
+		if _, _, tmpl := workloadState(t, c, false); !reflect.DeepEqual(tmpl, legacyTmpl) {
+			t.Fatal("a missing Secret restarted the held pods without approval")
+		}
+	})
+}
+
+func TestDhcp6MissingHeldSecretIsReported(t *testing.T) {
+	ctx := context.Background()
+	t.Run(subtestStandalone, func(t *testing.T) {
+		r, c, server := dhcp6CredentialHoldServer(t)
+		if err := reconcileWith(r, testDhcp4CR); err != nil {
+			t.Fatal(err)
+		}
+		held := mountedConfigSecret(t, c, testDhcp4CR, resources.ComponentDhcp6)
+		rotateSecret(t, c, secondPassword)
+		if err := reconcileWith(r, testDhcp4CR); err != nil {
+			t.Fatal(err)
+		}
+		removeSecret(t, c, held)
+		if err := reconcileWith(r, testDhcp4CR); err != nil {
+			t.Fatal(err)
+		}
+		got := &keav1alpha1.KeaDhcp6Server{}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(server), got); err != nil {
+			t.Fatal(err)
+		}
+		if !heldConfigMissing(got.Status.Conditions, keav1alpha1.ConditionTypeCredentialsRolloutPending, "Secret "+held) {
+			t.Errorf("CredentialsRolloutPending = %+v, want it to report the missing Secret %s",
+				findCondition(got.Status.Conditions, keav1alpha1.ConditionTypeCredentialsRolloutPending), held)
+		}
+		if now := mountedConfigSecret(t, c, testDhcp4CR, resources.ComponentDhcp6); now != held {
+			t.Fatalf("a missing Secret moved the held pods to %s without approval", now)
+		}
+	})
+}
+
+// removeSecret deletes a Secret that must exist.
+func removeSecret(t *testing.T, c client.Client, name string) {
+	t.Helper()
+	s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespaceDefault}}
+	if err := c.Delete(context.Background(), s); err != nil {
+		t.Fatal(err)
 	}
 }

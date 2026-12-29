@@ -172,8 +172,11 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	hold := decideTemplateHold(existing, server, server.Status.ObservedGeneration, durable, hashes, rollout.stamp)
 	rollout = settleCredentialHold(rollout, hold, existing,
 		secretNames(standaloneConfigSecret(server.Name, component, configHash, rollout.applied), nil))
-	reportRestartPending(&server.Status.Conditions, hold)
-	reportCredentialRollout(&server.Status.Conditions, rollout)
+	missing, err := missingHeldConfig(ctx, r.reader(), existing, server.Name, component, rollout, hold)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	reportHolds(&server.Status.Conditions, r.Recorder, server, rollout, hold, missing)
 	pp.podAnnotations = withCredentialsRevision(pp.podAnnotations, rollout.stamp)
 
 	// Resolve Stork agent sidecar params (if enabled).

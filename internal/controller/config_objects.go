@@ -19,11 +19,18 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
 	"github.com/openshift/ocp-kea-dhcp/internal/kea"
 	"github.com/openshift/ocp-kea-dhcp/internal/resources"
 )
@@ -140,6 +147,92 @@ func settleCredentialHold(r credentialRollout, hold templateHold, existing clien
 		}
 	}
 	return r
+}
+
+// missingHeldConfig returns the configuration objects that the pod template
+// of a held workload mounts and that no longer exist ("ConfigMap name" or
+// "Secret name", sorted). The operator cannot write them again: they hold the
+// configuration of an earlier release or credentials it no longer has. The
+// running pods are unaffected, but a pod that is replaced cannot start, so
+// the hold reports them (see reportHolds). Objects are read without the
+// cache, as a stale cache must not report an object as gone.
+func missingHeldConfig(ctx context.Context, c client.Reader, existing client.Object, crName, component string,
+	rollout credentialRollout, hold templateHold) ([]string, error) {
+	tmpl := podTemplate(existing)
+	if tmpl == nil || (rollout.pending == "" && hold.keep == nil) {
+		return nil, nil
+	}
+	prefix := crName + "-" + component
+	var missing []string
+	for _, v := range tmpl.Spec.Volumes {
+		var obj client.Object
+		var kind, name string
+		switch {
+		case v.ConfigMap != nil:
+			obj, kind, name = &corev1.ConfigMap{}, "ConfigMap", v.ConfigMap.Name
+		case v.Secret != nil:
+			obj, kind, name = &corev1.Secret{}, "Secret", v.Secret.SecretName
+		default:
+			continue
+		}
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: existing.GetNamespace()}, obj)
+		if apierrors.IsNotFound(err) {
+			missing = append(missing, kind+" "+name)
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading %s %s mounted by held pods: %w", kind, name, err)
+		}
+	}
+	sort.Strings(missing)
+	return missing, nil
+}
+
+// reasonHeldConfigMissing is the reason of a pending condition, and of the
+// event, for held pods that mount configuration objects that no longer exist.
+const reasonHeldConfigMissing = "HeldConfigurationMissing"
+
+// reportHolds reports a template hold and a credentials hold on the
+// conditions (reportRestartPending, reportCredentialRollout). When the held
+// pods mount configuration objects that no longer exist (missing, from
+// missingHeldConfig), the pending conditions say that those pods cannot be
+// replaced as they are. The operator does not end the hold by itself: the
+// running pods still serve, and restarting them is what the hold leaves to
+// the user. A Warning event is sent when this is first reported or the
+// missing objects change, not on every reconcile.
+func reportHolds(conditions *[]keav1alpha1.ConditionStatus, recorder record.EventRecorder, owner runtime.Object,
+	rollout credentialRollout, hold templateHold, missing []string) {
+	pending := []string{keav1alpha1.ConditionTypeRestartPending, keav1alpha1.ConditionTypeCredentialsRolloutPending}
+	names := strings.Join(missing, ", ")
+	announced := false
+	for _, condType := range pending {
+		if c := findCondition(*conditions, condType); c != nil && c.Reason == reasonHeldConfigMissing && strings.Contains(c.Message, "("+names+")") {
+			announced = true
+		}
+	}
+	reportRestartPending(conditions, hold)
+	reportCredentialRollout(conditions, rollout)
+	if len(missing) == 0 {
+		return
+	}
+	reported := false
+	for _, condType := range pending {
+		c := findCondition(*conditions, condType)
+		if c == nil || c.Status != string(metav1.ConditionTrue) {
+			continue
+		}
+		setCondition(conditions, condType, c.Status, reasonHeldConfigMissing, fmt.Sprintf(
+			"The pods still run, but their pod template mounts configuration that no longer exists (%s) and that the operator cannot write again, "+
+				"so a pod that is replaced will not start until the restart is approved. %s", names, c.Message))
+		reported = true
+	}
+	if reported && !announced {
+		recorder.Eventf(owner, corev1.EventTypeWarning, reasonHeldConfigMissing,
+			"Held pods mount configuration that no longer exists and cannot be replaced until the restart is approved: %s", names)
+	}
 }
 
 // secretNames flattens the configuration Secret names a template mounts.

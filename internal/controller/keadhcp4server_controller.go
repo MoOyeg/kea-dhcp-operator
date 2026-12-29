@@ -188,12 +188,15 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		server.Annotations[resources.ApproveCredentialRolloutAnnotation])
 	pp.templateHold = decideTemplateHold(existing, server, server.Status.ObservedGeneration, durable, hashes, rollout.stamp)
 	rollout = settleCredentialHold(rollout, pp.templateHold, existing, dhcp4ConfigSecrets(server, component, configHash, rollout.applied, *replicas, haEnabled))
-	reportCredentialRollout(&server.Status.Conditions, rollout)
 	pp.podAnnotations = withCredentialsRevision(pp.podAnnotations, rollout.stamp)
 	pp.appliedCredentials = rollout.applied
 	pp.keptRevisions = keptConfigRevisions(configHash, rollout, creds, pp.templateHold)
 	pp.existing = existing
-	reportRestartPending(&server.Status.Conditions, pp.templateHold)
+	missing, err := missingHeldConfig(ctx, r.reader(), existing, server.Name, component, rollout, pp.templateHold)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	reportHolds(&server.Status.Conditions, r.Recorder, server, rollout, pp.templateHold, missing)
 
 	// Resolve Stork agent sidecar params (if enabled).
 	storkAgent, err := r.resolveDhcp4StorkAgent(ctx, server)
