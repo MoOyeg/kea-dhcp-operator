@@ -30,6 +30,23 @@ jobs:
       # binaries for ENVTEST_K8S_VERSION, and runs the controller envtest suite.
       - name: Unit and envtest suites
         run: make test
+      # Release gate for v0.0.41 (see the cleanup hazard on #44): both
+      # scenarios of the ConfigMap cleanup regression test must run and pass,
+      # by name, so a rename, a skip or a dropped scenario fails the job.
+      - name: Mandatory ConfigMap cleanup regression test
+        shell: bash
+        run: |
+          go test ./internal/controller/ -count=1 -v \
+            -run '^TestHARolloutSecondChangeKeepsTheConfigurationOfTheOlderPod$' 2>&1 | tee cleanup-regression.log
+          status=0
+          for scenario in pods_of_the_current_release pods_of_an_earlier_release; do
+            if ! grep -q -- "--- PASS: TestHARolloutSecondChangeKeepsTheConfigurationOfTheOlderPod/${scenario} " cleanup-regression.log; then
+              echo "::error::ConfigMap cleanup regression scenario ${scenario} did not run and pass"
+              status=1
+            fi
+          done
+          { echo '### ConfigMap cleanup regression test'; grep -E -- '--- (PASS|FAIL|SKIP): TestHARolloutSecondChange' cleanup-regression.log; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
       - name: Lint
         run: make lint
 
