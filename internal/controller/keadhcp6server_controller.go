@@ -202,6 +202,7 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		Replicas:           replicas,
 		Resources:          server.Spec.Container.Resources,
 		HostNetwork:        pp.hostNetwork,
+		HighAvailability:   server.Spec.HighAvailability != nil,
 		NodeSelector:       pp.nodeSelector,
 		Tolerations:        pp.tolerations,
 		Affinity:           pp.affinity,

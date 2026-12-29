@@ -28,6 +28,7 @@ package health
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -124,34 +125,75 @@ const (
 	ReasonSocketsNotReady     = "DHCPSocketsNotReady"
 	ReasonDatabaseUnavailable = "DatabaseUnavailable"
 	ReasonServiceDisabled     = "ServiceDisabled"
+	ReasonHAJoining           = "HAJoining"
+	ReasonHAStateUnknown      = "HAStateUnknown"
 )
+
+// haJoiningStates are the HA states of a server that has started and does
+// not answer DHCP clients yet: it waits to learn its partner's state
+// (waiting), fetches the partner's leases (syncing), or has them and waits
+// for the partner to notice (ready). Kea leaves each of them by itself, also
+// when the partner never answers: after max-response-delay it serves alone,
+// in partner-down.
+var haJoiningStates = []string{"waiting", "syncing", haStateReady}
+
+// haStateReady is the HA state of a server that has its partner's leases
+// and does not serve yet; socketsReady is what status-get reports for open
+// DHCP sockets.
+const (
+	haStateReady = "ready"
+	socketsReady = "ready"
+)
+
+func haJoiningMessage(state string) string {
+	return "the server is joining its HA partner (HA state " + state + ") and does not serve clients yet"
+}
+
+const haStateUnknownMessage = "status-get does not report the local HA state"
 
 // ReadinessCommand is the readiness probe. For DHCPv4 and DHCPv6 the daemon
 // must answer status-get, have its DHCP sockets open, and not have its
 // service disabled by a lost database connection or by a dhcp-disable
-// command. Service disabled by HA (a standby, a server synchronizing with
-// its partner) does not fail it: a healthy standby is ready, and readiness
-// never waits for the peer. DHCP-DDNS only has to answer.
+// command. DHCP-DDNS only has to answer.
+//
+// With ha set (a server with an HA relationship) the server must also have
+// finished joining its partner: it is not ready in the states of
+// haJoiningStates. A pod that has just started is in them until it has
+// fetched its partner's leases, so a rolling update, which replaces the next
+// pod once this one is ready, does not take away the only copy of the
+// leases; when the synchronization keeps failing, the pod stays unready and
+// the rollout stops there. Readiness still never depends on the partner
+// being up: a standby is ready, a server whose partner is gone stays ready
+// (it serves, in load-balancing, communication-recovery or partner-down),
+// and one that starts alone becomes ready when Kea moves it to partner-down.
 //
 // The script matches Kea's own formatting of the response (checked against
-// the shipped images by TestProbesAgainstKea) and uses only shell builtins
-// besides wget. It prints the reason, which the kubelet records in the
-// probe failure event.
-func ReadinessCommand(component string) []string {
+// the shipped images by TestProbesAgainstKea and TestHAReadinessAgainstKea)
+// and uses only shell builtins besides wget. It prints the reason, which the
+// kubelet records in the probe failure event.
+func ReadinessCommand(component string, ha bool) []string {
 	port := Port(component)
 	if !ChecksDHCPService(component) {
 		return LivenessCommand(port)
 	}
 	q := func(s string) string { return "'" + s + "'" }
-	script := strings.Join([]string{
+	lines := []string{
 		"s=$(" + strings.Join(quoteAll(wgetArgs(port, "-", RequestTimeoutSeconds)), " ") + " 2>&1) || " +
 			"{ echo " + q(ReasonNotResponding+": no answer to status-get on "+url(port)+": ") + `"$s"; exit 1; }`,
 		`case "$s" in *` + q(`"result": 0`) + `*) ;; *) echo ` + q(ReasonStatusGetFailed+": ") + `"$s"; exit 1;; esac`,
 		`case "$s" in *` + q(`"status": "ready"`) + `*) ;; *) echo ` + q(ReasonSocketsNotReady+": the DHCP sockets are not open") + `; exit 1;; esac`,
 		`case "$s" in *` + q(`"disabled-by-db-connection": [  ]`) + `*) ;; *) echo ` + q(ReasonDatabaseUnavailable+": DHCP service is disabled until the database connection is restored") + `; exit 1;; esac`,
 		`case "$s" in *` + q(`"disabled-by-user": false`) + `*) ;; *) echo ` + q(ReasonServiceDisabled+": DHCP service was disabled by a dhcp-disable command") + `; exit 1;; esac`,
-	}, "\n")
-	return []string{"sh", "-c", script}
+	}
+	if ha {
+		// The local server's state is the only "state" key of the response
+		// (the partner's is "last-state").
+		lines = append(lines, `case "$s" in *`+q(`"state": "`)+`*) ;; *) echo `+q(ReasonHAStateUnknown+": "+haStateUnknownMessage)+`; exit 1;; esac`)
+		for _, state := range haJoiningStates {
+			lines = append(lines, `case "$s" in *`+q(`"state": "`+state+`"`)+`*) echo `+q(ReasonHAJoining+": "+haJoiningMessage(state))+`; exit 1;; esac`)
+		}
+	}
+	return []string{"sh", "-c", strings.Join(lines, "\n")}
 }
 
 func quoteAll(args []string) []string {
@@ -226,15 +268,16 @@ type Assessment struct {
 	Message string
 }
 
-// Assess applies the readiness probe's rules to a parsed response.
-func Assess(s *Status, checkDHCP bool) Assessment {
+// Assess applies the readiness probe's rules to a parsed response; ha as for
+// ReadinessCommand.
+func Assess(s *Status, checkDHCP, ha bool) Assessment {
 	if s.Result != 0 {
 		return Assessment{Reason: ReasonStatusGetFailed, Message: fmt.Sprintf("status-get returned result %d: %s", s.Result, s.Text)}
 	}
 	if !checkDHCP {
 		return Assessment{Ready: true}
 	}
-	if sk := s.Args.Sockets; sk == nil || sk.Status != "ready" {
+	if sk := s.Args.Sockets; sk == nil || sk.Status != socketsReady {
 		msg := "the DHCP sockets are not open"
 		if sk != nil {
 			msg = fmt.Sprintf("the DHCP sockets are %s", sk.Status)
@@ -251,6 +294,20 @@ func Assess(s *Status, checkDHCP bool) Assessment {
 		}
 		if st.DisabledByUser {
 			return Assessment{Reason: ReasonServiceDisabled, Message: "DHCP service was disabled by a dhcp-disable command"}
+		}
+	}
+	if ha {
+		if len(s.Args.HA) == 0 {
+			return Assessment{Reason: ReasonHAStateUnknown, Message: haStateUnknownMessage}
+		}
+		for _, rel := range s.Args.HA {
+			state := rel.Servers.Local.State
+			if state == "" {
+				return Assessment{Reason: ReasonHAStateUnknown, Message: haStateUnknownMessage}
+			}
+			if slices.Contains(haJoiningStates, state) {
+				return Assessment{Reason: ReasonHAJoining, Message: haJoiningMessage(state)}
+			}
 		}
 	}
 	return Assessment{Ready: true}
