@@ -96,14 +96,12 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	renderer := kea.NewDhcp6ConfigRenderer(&server.Spec)
 	secretEnvVars := dhcp6CredentialEnv(server, renderer)
 
-	// Resolve the referenced credential Secrets. Their revision goes on the
-	// pod template, so rotating one rolls the pods.
-	credRevision, done, err := credentialsGate(ctx, r.Client, r.Recorder, server, &server.Status.Conditions, &server.Status.Phase, secretEnvVars)
+	// Read the referenced credential Secrets: their values, and the revision
+	// of the same read. The revision goes on the pod template and into the
+	// name of the configuration Secret, so rotating a credential rolls the
+	// pods onto a new Secret.
+	creds, done, err := credentialsGate(ctx, r.Client, r.Recorder, server, &server.Status.Conditions, &server.Status.Phase, secretEnvVars)
 	if done {
-		return ctrl.Result{}, err
-	}
-	credValues, err := credentialValuesIfAny(ctx, r.Client, server.Namespace, secretEnvVars)
-	if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -122,25 +120,17 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, fmt.Errorf("rendering config: %w", err)
 	}
 
-	// 3. Compute config hash.
-	configHash := kea.ComputeHash(configJSON)
-
 	setCondition(&server.Status.Conditions, keav1alpha1.ConditionTypeConfigValid, "True", "ConfigRendered", "Configuration rendered successfully")
 
 	labels := resources.CommonLabels(server.Name, component)
 
-	// 4. Reconcile ConfigMap.
-	cm := resources.BuildConfigMap(server.Namespace, server.Name, component, configJSON, labels)
-	if err := reconcileResource(ctx, r.Client, r.Scheme, server, cm); err != nil {
-		return ctrl.Result{}, fmt.Errorf("reconciling ConfigMap: %w", err)
-	}
-	// The ConfigMap keeps the placeholder configuration; with credentials,
-	// the pods mount an operator-owned Secret with them rendered in.
-	if credValues != nil {
-		if err := writeConfigSecret(ctx, r.Client, r.Scheme, server, resources.ConfigSecretName(server.Name, component),
-			resources.ConfigFileName(component), configJSON, credValues, labels); err != nil {
-			return ctrl.Result{}, err
-		}
+	// 4. Write the configuration under the names of its revision: a
+	// ConfigMap with the placeholder configuration and, with credentials, an
+	// operator-owned Secret with them rendered in, which the pods mount. No
+	// object a running pod reads is modified.
+	configHash, err := writeStandaloneConfig(ctx, r.Client, r.Scheme, server, component, labels, configJSON, creds)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// 5. Reconcile ServiceAccount.
@@ -177,9 +167,11 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if existing != nil && !durable {
 		hashes.preProbe = dhcp6PreProbeHash(renderer, server)
 	}
-	rollout := decideCredentialRollout(existing, credRevision, hashes, durable,
+	rollout := decideCredentialRollout(existing, creds.revision, hashes, durable,
 		server.Annotations[resources.ApproveCredentialRolloutAnnotation])
 	hold := decideTemplateHold(existing, server, server.Status.ObservedGeneration, durable, hashes, rollout.stamp)
+	rollout = settleCredentialHold(rollout, hold, existing,
+		secretNames(standaloneConfigSecret(server.Name, component, configHash, rollout.applied), nil))
 	reportRestartPending(&server.Status.Conditions, hold)
 	reportCredentialRollout(&server.Status.Conditions, rollout)
 	pp.podAnnotations = withCredentialsRevision(pp.podAnnotations, rollout.stamp)
@@ -196,7 +188,7 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		Component:          component,
 		Command:            resources.DefaultCommandForComponent(component),
 		ConfigFileName:     resources.ConfigFileName(component),
-		ConfigMapName:      resources.ConfigMapName(server.Name, component),
+		ConfigMapName:      resources.ConfigMapRevisionName(server.Name, component, resources.ShortRevision(configHash)),
 		Image:              pp.image,
 		ImagePullPolicy:    server.Spec.Container.ImagePullPolicy,
 		Replicas:           replicas,
@@ -211,15 +203,19 @@ func (r *KeaDhcp6ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		ImagePullSecrets:   server.Spec.Container.ImagePullSecrets,
 		PodAnnotations:     pp.podAnnotations,
 		StorkAgent:         storkAgent,
-		ConfigSecretName:   configSecretName(credValues != nil, server.Name, component),
+		ConfigSecretName:   standaloneConfigSecret(server.Name, component, configHash, rollout.applied),
 		LeaseClaimName:     storage.claimName,
 	}
 	deploy := resources.BuildDeployment(dp)
 	withAppliedCredentials(deploy, rollout.applied)
 	applyTemplateHold(deploy, hold)
+	if hold.keep == nil {
+		recordConfigRevision(deploy, existing, resources.ShortRevision(configHash))
+	}
 	if err := reconcileResource(ctx, r.Client, r.Scheme, server, deploy); err != nil {
 		return ctrl.Result{}, fmt.Errorf("reconciling Deployment: %w", err)
 	}
+	collectStaleConfigs(ctx, r.Client, r.reader(), server, component, deploy, keptConfigRevisions(configHash, rollout, creds, hold))
 
 	// 7. Reconcile Service if control socket is HTTP.
 	if err := r.reconcileDhcp6ControlService(ctx, server, component); err != nil {
@@ -386,7 +382,7 @@ func (r *KeaDhcp6ServerReconciler) updateDhcp6Status(ctx context.Context, server
 
 	server.Status.ReadyReplicas = readyReplicas
 	server.Status.ConfigHash = configHash
-	server.Status.ConfigMapRef = resources.ConfigMapName(server.Name, component)
+	server.Status.ConfigMapRef = resources.ConfigMapRevisionName(server.Name, component, resources.ShortRevision(configHash))
 	server.Status.ObservedGeneration = server.Generation
 	clearDegraded(&server.Status.Conditions)
 
@@ -394,11 +390,7 @@ func (r *KeaDhcp6ServerReconciler) updateDhcp6Status(ctx context.Context, server
 	if currentDeploy.UID != "" {
 		workload = currentDeploy
 	}
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
-	recheck := reportInstances(ctx, instanceCollector{reader: reader, exec: r.Exec, now: time.Now}, workload,
+	recheck := reportInstances(ctx, instanceCollector{reader: r.reader(), exec: r.Exec, now: time.Now}, workload,
 		server.Name, component, server.Spec.HighAvailability != nil, server.Generation, readyReplicas, *replicas,
 		&server.Status.Conditions, &server.Status.Instances)
 	reportHeldChanges(&server.Status.Conditions, server.Generation, held)

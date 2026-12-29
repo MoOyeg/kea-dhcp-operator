@@ -60,7 +60,7 @@ Manages a **Kea DHCPv4 server** (`kea-dhcp4` daemon).
 | `phase` | `Pending`, `Progressing`, `Running`, or `Error` |
 | `readyReplicas` | Number of ready pods |
 | `configHash` | SHA-256 hash of the rendered configuration |
-| `configMapRef` | Name of the ConfigMap containing the config |
+| `configMapRef` | Name of the ConfigMap that holds the configuration rendered from the current spec, with placeholders instead of credentials. For a DHCP server this is a [revision-specific](#configuration-objects) name |
 | `conditions` | `Ready`, `ConfigurationValid`, `Progressing`, and `Degraded` when something blocks the requested configuration |
 
 When the spec cannot be rendered or run, `ConfigurationValid=False` names the
@@ -206,7 +206,7 @@ A StatefulSet cannot change its claims in place. Changing `leaseStorage` on a ru
 
 ### Credential Secrets and rotation
 
-Database credentials (`lease-database`, `hosts-database`, each `hosts-databases` entry), Control Agent client passwords and DDNS TSIG secrets are read by the operator and rendered into the Kea configuration, which it stores in an operator-owned Secret named `<cr>-<component>-config` (for HA, `<cr>-<component>-config-<ordinal>`). The pods mount that Secret read-only where the configuration lives; nothing is substituted at startup, so every character of a credential reaches Kea unchanged. The `<cr>-<component>` ConfigMaps keep the same configuration with placeholders instead of credentials, for inspection. Anyone who can read Secrets in the namespace can read the configuration Secret, which is the same audience that can read the credential Secrets themselves.
+Database credentials (`lease-database`, `hosts-database`, each `hosts-databases` entry), Control Agent client passwords and DDNS TSIG secrets are read by the operator and rendered into the Kea configuration, which it stores in an operator-owned Secret (see [Configuration objects](#configuration-objects) for its name). The pods mount that Secret read-only where the configuration lives; nothing is substituted at startup, so every character of a credential reaches Kea unchanged. A ConfigMap keeps the same configuration with placeholders instead of credentials, for inspection. Anyone who can read Secrets in the namespace can read the configuration Secret, which is the same audience that can read the credential Secrets themselves.
 
 Kea reads its configuration when it starts. The operator watches every Secret these fields reference, including ones marked `optional`, and tracks a credentials revision derived from the Secrets' names, UIDs and resource versions, never from their data. Any update to a referenced Secret counts, including a metadata-only one, and so does deleting and recreating it. An optional Secret that does not exist is allowed and tracked as absent.
 
@@ -216,7 +216,7 @@ A new revision only reaches Kea when the pods restart, and a restart discards wh
 |---------------|----------------------------------------------|
 | `lease-database` is MySQL or PostgreSQL | The pods roll once and read the new value. A standalone server restarts once. |
 | Control Agent, DDNS | The pods roll once; they keep no leases. |
-| Memfile leases (no `lease-database`, or `type: memfile`), standalone or HA | The pods are **not** restarted, because their lease files live in an `emptyDir` and a restart would let Kea hand out addresses that are still in use. The CR reports `CredentialsRolloutPending=True` naming the new revision. The pods keep the previous credentials until the next configuration change restarts them anyway, or until you approve that revision. Meanwhile `ConfigurationApplied` is `False` with the reason `CredentialsRolloutPending`, and `Ready` stays `True`. |
+| Memfile leases (no `lease-database`, or `type: memfile`), standalone or HA | The pods are **not** restarted, because their lease files live in an `emptyDir` and a restart would let Kea hand out addresses that are still in use. The CR reports `CredentialsRolloutPending=True` naming the new revision. The pods keep the previous credentials until the next configuration change restarts them anyway, or until you approve that revision. That holds across container restarts and pod replacements too: the configuration Secret the pods mount is the one rendered from the previous credentials, and the operator does not change it. Keep the previous credentials valid in the database until the rollout is applied. Meanwhile `ConfigurationApplied` is `False` with the reason `CredentialsRolloutPending`, and `Ready` stays `True`. |
 
 To apply a held revision immediately and accept losing the memfile leases, copy the revision from the condition message:
 
@@ -226,6 +226,19 @@ kubectl annotate kd4 <name> -n <namespace> --overwrite \
 ```
 
 An approval covers only the revision it names; a later rotation is held again. To keep leases across the restart, export and import them as described in [Preserving memfile leases](ha.md#preserving-memfile-leases).
+
+### Configuration objects
+
+The DHCPv4 and DHCPv6 servers keep their rendered configuration in objects named after what is in them, so a pod only ever reads the configuration its pod template names:
+
+| Object | Standalone | HA (one per ordinal) |
+|--------|------------|----------------------|
+| ConfigMap, placeholders instead of credentials | `<cr>-<component>-<config revision>` | `<cr>-<component>-<ordinal>-<config revision>` |
+| Secret, credentials rendered in (only when credentials are referenced) | `<cr>-<component>-config-<config revision>-<credentials revision>` | `<cr>-<component>-config-<ordinal>-<config revision>-<credentials revision>` |
+
+The config revision is the start of `status.configHash`; the credentials revision is the start of the revision described above. The operator writes the objects of the revisions it renders now and never changes any other, so a pod whose restart is held back (the two sections around this one) finds the same file after a container restart or a pod replacement as on its first start. Objects are removed by reference, not by age: the operator keeps what the Deployment or StatefulSet template mounts, what any pod of the server still mounts, and the current and previous configuration revision, and removes the rest.
+
+Workloads created by v0.0.40 or earlier mount fixed-name objects (`<cr>-<component>`, `<cr>-<component>-config`). They move to the names above when their pods next restart for the new pod template. While their template is held (`RestartPending=True`), the operator leaves those fixed-name objects exactly as the earlier release wrote them and stages the current configuration next to them; if you delete or edit them yourself, the operator does not put them back, and the pods' next start reads what you left. They are removed once nothing mounts them. The Control Agent and DHCP-DDNS keep the fixed names.
 
 ### Operator upgrades and memfile leases
 
@@ -244,7 +257,7 @@ A workload last written by v0.0.35 or earlier has no record of the spec generati
 - Workloads with a database lease backend move to revision 5 at once. Their pods roll once.
 - Memfile workloads keep their old template and report `RestartPending=True`, so they stay exposed to the crash loop until they move to revision 5. Approve the restart (after preserving the leases if they matter), or let the next spec or configuration change apply it. Until then, recover a pod that loops with `DHCP4_ALREADY_RUNNING` by deleting it.
 
-**Template revision 6 (health probes).** The DHCPv4, DHCPv6 and DHCP-DDNS containers get startup, liveness and readiness probes, and the rendered configuration gains a loopback probe control socket; see [Health probes and status](health.md). Database-backed workloads roll once. Memfile workloads keep their template and report `RestartPending=True`; the configuration change from the probe socket alone does not restart them.
+**Template revision 6 (health probes).** The DHCPv4, DHCPv6 and DHCP-DDNS containers get startup, liveness and readiness probes, and the rendered configuration gains a loopback probe control socket; see [Health probes and status](health.md). Database-backed workloads roll once. Memfile workloads keep their template and report `RestartPending=True`; the configuration change from the probe socket alone does not restart them. Revision 6 also moves the DHCP servers to [revision-specific configuration objects](#configuration-objects), so held pods keep reading the configuration of the release that started them, without the probe socket, also after a container restart.
 
 Upgrading the operator never restarts pods to start tracking credentials: workloads created by an earlier release adopt their current revision, recorded on the Deployment or StatefulSet object, without a pod template change. A Secret rotated before the upgrade is therefore not detected until it changes again.
 
