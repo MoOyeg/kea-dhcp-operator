@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"regexp"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -43,8 +44,10 @@ func withConfigRevision(labels map[string]string, rev string) map[string]string 
 
 // recordConfigRevision records on the workload object which configuration
 // revision its template references and, when that changes, which one it
-// replaced; the previous revision's objects are kept so the workload can be
-// rolled back.
+// replaced. The previous revision's objects are kept (collectStaleConfigs),
+// so the revision of the workload before the last configuration change can
+// still start: for a pod the workload controller creates from it, or for a
+// manual "rollout undo" while the operator is not running.
 func recordConfigRevision(workload client.Object, existing client.Object, rev string) {
 	previous := ""
 	if existing != nil {
@@ -92,27 +95,62 @@ type keptRevisions struct {
 	heldTemplate bool
 }
 
+// rolloutSettled reports whether the workload controller creates pods from
+// the workload's current pod template only. While a rollout is in progress
+// it still creates them from the revision being replaced: a Deployment keeps
+// the old ReplicaSet scaled up until the new pod is available, and a
+// StatefulSet recreates a pod the rolling update has not reached yet from its
+// current revision. A rollout that never finishes (the new pods fail) leaves
+// that state in place for as long as it takes.
+func rolloutSettled(workload client.Object) bool {
+	switch w := workload.(type) {
+	case *appsv1.Deployment:
+		want := int32(1)
+		if w.Spec.Replicas != nil {
+			want = *w.Spec.Replicas
+		}
+		st := w.Status
+		// Every pod is of the new ReplicaSet and available: the old
+		// ReplicaSets have been scaled to zero.
+		return st.ObservedGeneration >= w.Generation && st.Replicas == st.UpdatedReplicas &&
+			st.UpdatedReplicas >= want && st.AvailableReplicas >= want
+	case *appsv1.StatefulSet:
+		st := w.Status
+		return st.ObservedGeneration >= w.Generation && st.UpdateRevision != "" && st.CurrentRevision == st.UpdateRevision
+	}
+	return false
+}
+
 // collectStaleConfigs deletes the configuration ConfigMaps and Secrets of a
 // DHCP server that nothing can still use. It decides by reference, never by
 // age. Kept are:
 //
 //   - every object the workload's pod template mounts, which for a held
 //     template are the objects of the release that rendered it;
+//   - everything, for as long as a rollout is in progress (rolloutSettled):
+//     until it finishes the workload controller can still create pods from
+//     the revision being replaced, whether or not one exists right now;
 //   - every object a live pod of the server mounts (pods are read without the
-//     cache, which only holds Stork agent pods), so a pod that has not been
-//     replaced yet keeps what it started with;
+//     cache, which only holds Stork agent pods), so a pod that is still
+//     terminating keeps what it started with;
 //   - the objects of the revisions in keep and of the workload's recorded
 //     current and previous configuration revision. A configuration Secret
-//     additionally has to carry one of the credentials revisions in keep.
+//     additionally has to carry one of the credentials revisions in keep:
+//     the Secret of credentials that were rotated out is not kept once the
+//     rollout that replaced it has finished and no pod mounts it.
 //
 // Everything else that this CR controls and that is a configuration object
 // (staged under a revision, or under the fixed names of earlier releases) is
 // removed; the fixed-name objects only once the template of the release that
-// wrote them is no longer held (keep.heldTemplate). Failures are logged and retried on the next reconcile; they never
-// fail the reconcile, and when the pods cannot be listed nothing is removed.
+// wrote them is no longer held (keep.heldTemplate). Failures are logged and
+// retried on the next reconcile; they never fail the reconcile, and when the
+// pods cannot be listed nothing is removed.
 func collectStaleConfigs(ctx context.Context, c client.Client, pods client.Reader, owner client.Object,
 	component string, workload client.Object, keep keptRevisions) {
 	logger := log.FromContext(ctx)
+	if !rolloutSettled(workload) {
+		return
+	}
 	keepNames := map[string]bool{}
 	addVolumes := func(volumes []corev1.Volume) {
 		for _, v := range volumes {
@@ -141,15 +179,6 @@ func collectStaleConfigs(ctx context.Context, c client.Client, pods client.Reade
 	}
 
 	selector := client.MatchingLabels(resources.CommonLabels(owner.GetName(), component))
-	podList := &corev1.PodList{}
-	if err := pods.List(ctx, podList, client.InNamespace(owner.GetNamespace()), selector); err != nil {
-		logger.Error(err, "listing pods before removing stale configuration revisions; will retry")
-		return
-	}
-	for i := range podList.Items {
-		addVolumes(podList.Items[i].Spec.Volumes)
-	}
-
 	stale := staleConfigObjects(owner, component)
 	cms := &corev1.ConfigMapList{}
 	secrets := &corev1.SecretList{}
@@ -161,18 +190,34 @@ func collectStaleConfigs(ctx context.Context, c client.Client, pods client.Reade
 		logger.Error(err, "listing Secrets for configuration cleanup; will retry")
 		return
 	}
-	var candidates []client.Object
-	for i := range cms.Items {
-		if stale(&cms.Items[i], "cm/", keepNames, keepRevs, nil, keep.heldTemplate) {
-			candidates = append(candidates, &cms.Items[i])
+	candidates := func() []client.Object {
+		var out []client.Object
+		for i := range cms.Items {
+			if stale(&cms.Items[i], "cm/", keepNames, keepRevs, nil, keep.heldTemplate) {
+				out = append(out, &cms.Items[i])
+			}
 		}
-	}
-	for i := range secrets.Items {
-		if stale(&secrets.Items[i], "secret/", keepNames, keepRevs, keepCreds, keep.heldTemplate) {
-			candidates = append(candidates, &secrets.Items[i])
+		for i := range secrets.Items {
+			if stale(&secrets.Items[i], "secret/", keepNames, keepRevs, keepCreds, keep.heldTemplate) {
+				out = append(out, &secrets.Items[i])
+			}
 		}
+		return out
 	}
-	for _, obj := range candidates {
+	// The pods are only read, without the cache, when there is something
+	// they could still be using.
+	if len(candidates()) == 0 {
+		return
+	}
+	podList := &corev1.PodList{}
+	if err := pods.List(ctx, podList, client.InNamespace(owner.GetNamespace()), selector); err != nil {
+		logger.Error(err, "listing pods before removing stale configuration revisions; will retry")
+		return
+	}
+	for i := range podList.Items {
+		addVolumes(podList.Items[i].Spec.Volumes)
+	}
+	for _, obj := range candidates() {
 		if err := c.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
 			logger.Error(err, "removing a stale configuration revision; will retry", "name", obj.GetName())
 			continue

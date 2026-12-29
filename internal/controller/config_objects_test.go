@@ -223,6 +223,11 @@ func TestUpgradeLeavesHeldConfigurationObjectsAlone(t *testing.T) {
 				t.Fatal(err)
 			}
 			reconcile()
+			if len(deleted) != 0 {
+				t.Errorf("%v removed before the approved rollout finished", deleted)
+			}
+			finishRollouts(t, c)
+			reconcile()
 			got := workload.DeepCopyObject().(client.Object)
 			if err := c.Get(ctx, client.ObjectKeyFromObject(workload), got); err != nil {
 				t.Fatal(err)
@@ -354,6 +359,7 @@ func TestHeldCredentialRotationKeepsMountedSecret(t *testing.T) {
 			if err := c.Create(ctx, podMounting("not-replaced-yet", mounted...)); err != nil {
 				t.Fatal(err)
 			}
+			finishRollouts(t, c)
 			updateDhcp4Spec(t, c, func(s *keav1alpha1.KeaDhcp4Server) {
 				s.Annotations = map[string]string{resources.ApproveCredentialRolloutAnnotation: pending}
 			})
@@ -481,6 +487,10 @@ func TestReleasedLegacyTemplateTakesCurrentCredentials(t *testing.T) {
 	if cond := conditionOf(getDhcp4(t, c), keav1alpha1.ConditionTypeCredentialsRolloutPending); cond == nil || cond.Status != condFalse {
 		t.Errorf("CredentialsRolloutPending = %+v, want False once the pods take the current credentials", cond)
 	}
+	finishRollouts(t, c)
+	if err := reconcileDhcp4(r); err != nil {
+		t.Fatal(err)
+	}
 	if exists(t, c, &corev1.Secret{}, legacySecret) {
 		t.Error("the fixed-name Secret was not removed after its last user went away")
 	}
@@ -603,6 +613,7 @@ func TestConfigCleanupNeedsThePodList(t *testing.T) {
 	if err := reconcileDhcp4(r); err != nil {
 		t.Fatal(err)
 	}
+	finishRollouts(t, c)
 	failPods = true
 	for _, life := range []int32{7200, 9000, 10800} {
 		changeValidLifetime(t, c, life)
@@ -684,6 +695,7 @@ func TestDhcp6HeldCredentialRotationKeepsMountedSecret(t *testing.T) {
 	if rolled == first || !strings.Contains(cfg, secondPassword) {
 		t.Fatalf("approval did not move the pods to the Secret of the rotated credentials (%s)", rolled)
 	}
+	finishRollouts(t, c)
 	if err := reconcileWith(r, testDhcp4CR); err != nil {
 		t.Fatal(err)
 	}
@@ -841,5 +853,158 @@ func removeSecret(t *testing.T, c client.Client, name string) {
 	s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespaceDefault}}
 	if err := c.Delete(context.Background(), s); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// setRollouts stands in for the workload controllers, which no test runs: it
+// reports every Deployment and StatefulSet as rolled out (all pods of the
+// current template, and available) or as in the middle of a rollout that
+// still has a pod of the revision being replaced.
+func setRollouts(t *testing.T, c client.Client, done bool) {
+	t.Helper()
+	ctx := context.Background()
+	deployments := &appsv1.DeploymentList{}
+	if err := c.List(ctx, deployments); err != nil {
+		t.Fatal(err)
+	}
+	for i := range deployments.Items {
+		d := &deployments.Items[i]
+		d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1}
+		if !done {
+			d.Status.Replicas = 2
+		}
+		if err := c.Status().Update(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sets := &appsv1.StatefulSetList{}
+	if err := c.List(ctx, sets); err != nil {
+		t.Fatal(err)
+	}
+	for i := range sets.Items {
+		s := &sets.Items[i]
+		const updateRevision = "revision-b"
+		s.Status = appsv1.StatefulSetStatus{ObservedGeneration: s.Generation, CurrentRevision: updateRevision, UpdateRevision: updateRevision}
+		if !done {
+			s.Status.CurrentRevision = "revision-a"
+		}
+		if err := c.Status().Update(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func finishRollouts(t *testing.T, c client.Client) {
+	t.Helper()
+	setRollouts(t, c, true)
+}
+
+// While a rollout is in progress the workload controller can still create a
+// pod from the revision being replaced, whether or not one exists at the
+// moment, so nothing is removed, however long the rollout takes. Once it has
+// finished, the previous configuration revision stays, and the Secrets of
+// the credentials that were rotated out go.
+func TestCleanupWaitsForTheRollout(t *testing.T) {
+	for _, ha := range []bool{false, true} {
+		name := subtestStandalone
+		if ha {
+			name = "ha"
+		}
+		t.Run(name, func(t *testing.T) {
+			var deleted []string
+			r, c := credentialHoldServer(t, ha, &deleted)
+			finishRollouts(t, c)
+			first := configObjectPrints(t, c)
+
+			// A configuration change, which also rolls out a rotation, and
+			// then two more changes while the first rollout is stuck. No pod
+			// mounts anything in this test.
+			rotateSecret(t, c, secondPassword)
+			setRollouts(t, c, false) // the fake client does not advance metadata.generation
+			for _, life := range []int32{7200, 9000, 10800} {
+				changeValidLifetime(t, c, life)
+				for range 2 {
+					if err := reconcileDhcp4(r); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if len(deleted) != 0 {
+				t.Fatalf("%v removed while a rollout was in progress", deleted)
+			}
+			stuck := configObjectPrints(t, c)
+			for obj := range first {
+				if _, ok := stuck[obj]; !ok {
+					t.Errorf("%s, which the revision being replaced mounts, is gone", obj)
+				}
+			}
+
+			finishRollouts(t, c)
+			if err := reconcileDhcp4(r); err != nil {
+				t.Fatal(err)
+			}
+			_, meta, tmpl := workloadState(t, c, ha)
+			current, previous := meta[resources.ConfigRevisionAnnotation], meta[resources.PreviousConfigRevisionAnnotation]
+			if current == "" || previous == "" || current == previous {
+				t.Fatalf("recorded configuration revisions: current %q previous %q", current, previous)
+			}
+			cms, mounted := configVolumeSources(&tmpl)
+			after := configObjectPrints(t, c)
+			for _, cm := range cms {
+				if _, ok := after["cm/"+cm]; !ok {
+					t.Errorf("ConfigMap %s, which the pod template mounts, was removed", cm)
+				}
+			}
+			if !secretsHold(t, c, mounted, secondPassword) {
+				t.Errorf("the Secrets the pod template mounts (%v) do not hold the current credentials", mounted)
+			}
+			keptPrevious := false
+			for obj := range after {
+				name := obj[strings.Index(obj, "/")+1:]
+				switch {
+				case strings.HasPrefix(obj, "cm/") && strings.HasSuffix(name, "-"+previous):
+					keptPrevious = true
+				case strings.HasPrefix(obj, "cm/") && !strings.HasSuffix(name, "-"+current):
+					t.Errorf("ConfigMap %s is neither of the current nor of the previous revision", name)
+				case strings.HasPrefix(obj, "secret/") && name != testCredSecret && secretsHold(t, c, []string{name}, firstPassword):
+					t.Errorf("Secret %s still holds the credentials that were rotated out", name)
+				}
+			}
+			if !keptPrevious {
+				t.Errorf("the previous configuration revision %s was not kept: %v", previous, after)
+			}
+		})
+	}
+}
+
+func TestRolloutSettled(t *testing.T) {
+	one := int32(1)
+	deploy := func(gen, observed int64, replicas, updated, available int32) *appsv1.Deployment {
+		return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: gen}, Spec: appsv1.DeploymentSpec{Replicas: &one},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: observed, Replicas: replicas, UpdatedReplicas: updated, AvailableReplicas: available}}
+	}
+	sts := func(gen, observed int64, current, update string) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Generation: gen},
+			Status: appsv1.StatefulSetStatus{ObservedGeneration: observed, CurrentRevision: current, UpdateRevision: update}}
+	}
+	for name, tc := range map[string]struct {
+		workload client.Object
+		want     bool
+	}{
+		"deployment rolled out":                        {deploy(3, 3, 1, 1, 1), true},
+		"deployment just created":                      {deploy(1, 0, 0, 0, 0), false},
+		"deployment template not observed yet":         {deploy(4, 3, 1, 1, 1), false},
+		"deployment old pod still serving":             {deploy(3, 3, 2, 1, 1), false},
+		"deployment old pod gone, new one not ready":   {deploy(3, 3, 1, 1, 0), false},
+		"deployment recreate, new pod not created yet": {deploy(3, 3, 0, 0, 0), false},
+		"statefulset rolled out":                       {sts(2, 2, "b", "b"), true},
+		"statefulset just created":                     {sts(1, 0, "", ""), false},
+		"statefulset template not observed yet":        {sts(3, 2, "b", "b"), false},
+		"statefulset rolling":                          {sts(2, 2, "a", "b"), false},
+		"no workload":                                  {nil, false},
+	} {
+		if got := rolloutSettled(tc.workload); got != tc.want {
+			t.Errorf("%s: settled = %v, want %v", name, got, tc.want)
+		}
 	}
 }

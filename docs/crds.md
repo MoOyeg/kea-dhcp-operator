@@ -60,7 +60,7 @@ Manages a **Kea DHCPv4 server** (`kea-dhcp4` daemon).
 | `phase` | `Pending`, `Progressing`, `Running`, or `Error` |
 | `readyReplicas` | Number of ready pods |
 | `configHash` | SHA-256 hash of the rendered configuration |
-| `configMapRef` | Name of the ConfigMap that holds the configuration rendered from the current spec, with placeholders instead of credentials. For a DHCP server this is a [revision-specific](#configuration-objects) name |
+| `configMapRef` | Name of the ConfigMap that holds the configuration rendered from the current spec, with placeholders instead of credentials. For a standalone DHCPv4 server and for a DHCPv6 server this is a [revision-specific](#configuration-objects) name. A DHCPv4 server with high availability has one ConfigMap per pod and no ConfigMap of this name: the value is the prefix `<cr>-dhcp4`, and the ConfigMap of a pod is `<configMapRef>-<ordinal>-<config revision>`, where the config revision is the first 10 characters of `configHash` |
 | `conditions` | `Ready`, `ConfigurationValid`, `Progressing`, and `Degraded` when something blocks the requested configuration |
 
 When the spec cannot be rendered or run, `ConfigurationValid=False` names the
@@ -236,7 +236,25 @@ The DHCPv4 and DHCPv6 servers keep their rendered configuration in objects named
 | ConfigMap, placeholders instead of credentials | `<cr>-<component>-<config revision>` | `<cr>-<component>-<ordinal>-<config revision>` |
 | Secret, credentials rendered in (only when credentials are referenced) | `<cr>-<component>-config-<config revision>-<credentials revision>` | `<cr>-<component>-config-<ordinal>-<config revision>-<credentials revision>` |
 
-The config revision is the start of `status.configHash`; the credentials revision is the start of the revision described above. The operator writes the objects of the revisions it renders now and never changes any other, so a pod whose restart is held back (the two sections around this one) finds the same file after a container restart or a pod replacement as on its first start. Objects are removed by reference, not by age: the operator keeps what the Deployment or StatefulSet template mounts, what any pod of the server still mounts, and the current and previous configuration revision, and removes the rest.
+The config revision is the first 10 characters of `status.configHash`; the credentials revision is the start of the revision described above. The operator writes the objects of the revisions it renders now and never changes any other, so a pod whose restart is held back (the two sections around this one) finds the same file after a container restart or a pod replacement as on its first start.
+
+Objects are removed by reference, not by age. The operator keeps:
+
+- What the Deployment or StatefulSet pod template mounts.
+- What any pod of the server mounts, including one that is terminating.
+- Everything, for as long as a rollout is in progress. Until the rollout finishes, Kubernetes can still create pods from the revision being replaced: a Deployment keeps the old ReplicaSet until the new pod is available, and a StatefulSet recreates a pod the rolling update has not reached from its current revision. If the new pods never become ready, the objects of the old revision stay for as long as that lasts.
+- The configuration rendered now, even when nothing mounts it yet because a restart is held back.
+- The previous configuration revision, recorded on the Deployment or StatefulSet as `kea.openshift.io/previous-config-revision`.
+
+It removes the rest once the rollout has finished. That includes the Secret rendered from credentials that were rotated out: it is removed as soon as no pod mounts it, so a retired credential does not stay in the namespace.
+
+**Rolling back.** The operator owns the pod template, so roll back by changing the resource, not the workload: a `kubectl rollout undo` on the Deployment or StatefulSet is replaced by the operator's template on the next reconcile.
+
+- Revert the spec to roll back a configuration change. The names are derived from the content, so the same spec gives the same objects again.
+- Change the referenced Secret back to roll back a credential. This is a new credentials revision, and it is rendered into a new Secret.
+- Earlier revisions in the workload's history (old ReplicaSets and ControllerRevisions) are not kept startable beyond the previous configuration revision, and not at all across a credential rotation.
+
+**Downgrading the operator.** v0.0.40 and earlier write the fixed names below and render a pod template that mounts them, so after a downgrade every DHCP workload that runs the revision 6 template restarts onto fixed-name objects. That includes memfile workloads, because the older release renders the configuration without the probe socket and sees a configuration change; preserve their leases first. Workloads still held on an earlier template are not restarted. The revision-specific objects stay behind unused; they belong to the resource and are deleted with it, or cleaned up after the next upgrade.
 
 Workloads created by v0.0.40 or earlier mount fixed-name objects (`<cr>-<component>`, `<cr>-<component>-config`). They move to the names above when their pods next restart for the new pod template. While their template is held (`RestartPending=True`), the operator leaves those fixed-name objects exactly as the earlier release wrote them and stages the current configuration next to them; if you edit them yourself, the operator does not put them back, and the pods' next start reads what you left. They are removed once nothing mounts them. The Control Agent and DHCP-DDNS keep the fixed names.
 

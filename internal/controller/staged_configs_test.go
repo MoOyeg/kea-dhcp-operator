@@ -90,6 +90,7 @@ func TestStagedHARevisionsAndCleanup(t *testing.T) {
 	if rev1 == "" || prev != "" {
 		t.Fatalf("first revision %q previous %q", rev1, prev)
 	}
+	finishRollouts(t, c)
 	first := haConfigMapNames(t, c)
 	if err := reconcileDhcp4(r); err != nil {
 		t.Fatal(err)
@@ -137,6 +138,7 @@ func TestStagedHARevisionsKeptWhilePodsUseThem(t *testing.T) {
 		t.Fatal(err)
 	}
 	rev1, _ := stsRevisions(t, c)
+	finishRollouts(t, c)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: testDhcp4CR + "-dhcp4-0", Namespace: testNamespaceDefault,
 			Labels: resources.CommonLabels(testDhcp4CR, testComponent4)},
@@ -219,6 +221,7 @@ func TestLegacyHAConfigObjectsCleanup(t *testing.T) {
 
 	// Approving the restart moves the workload to staged objects; the legacy
 	// ones go, the foreign one stays.
+	finishRollouts(t, c)
 	updateDhcp4Spec(t, c, func(s *keav1alpha1.KeaDhcp4Server) {
 		s.Annotations = map[string]string{resources.ApproveRestartAnnotation: resources.TemplateRevision}
 	})
