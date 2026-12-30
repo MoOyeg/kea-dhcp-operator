@@ -445,7 +445,7 @@ Each section is optional. Only specified components are deployed.
 
 ## High Availability
 
-HA is configured via the `high-availability` field on KeaDhcp4Server (DHCPv6 HA is not yet supported). When set, the operator automatically:
+HA is configured via the `high-availability` field. The operator manages an HA pair only for a KeaDhcp4Server; see the end of this list for a KeaDhcp6Server. When the field is set on a KeaDhcp4Server, the operator automatically:
 
 1. Injects `libdhcp_lease_cmds.so` (required for lease synchronization)
 2. Injects `libdhcp_ha.so` with the HA configuration
@@ -456,6 +456,8 @@ HA is configured via the `high-availability` field on KeaDhcp4Server (DHCPv6 HA 
 7. Fills in peer URLs with the HA listener's port (see [HA Listener Port and HTTP Control Sockets](#ha-listener-port-and-http-control-sockets)); Kea binds the HA listener to this server's peer URL, which the init container points at the pod IP
 8. Injects **pod anti-affinity** so primary and secondary pods are scheduled on different nodes (preferred/soft constraint)
 9. Supports **static peer addresses** — use the `address` field on each peer to assign fixed IPs on the NAD interface (must be in the subnet but outside the DHCP pool)
+
+A KeaDhcp6Server gets only the hooks (items 1 and 2) and the HA listener's port in its peer URLs. It accepts `high-availability` only with one replica and stays a one-pod Deployment, so each DHCPv6 peer is its own KeaDhcp6Server, which names itself in `this-server-name`. Set the `url` of every peer: a URL left empty is filled with the name of a StatefulSet pod, which a DHCPv6 server does not have. From template revision 6 on, its readiness follows the [HA rule](health.md#readiness-of-an-ha-server).
 
 ### Modes
 
