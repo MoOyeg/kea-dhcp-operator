@@ -38,6 +38,7 @@ import (
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
 	"github.com/openshift/ocp-kea-dhcp/internal/harollout"
 	"github.com/openshift/ocp-kea-dhcp/internal/health"
+	"github.com/openshift/ocp-kea-dhcp/internal/leasefile"
 	"github.com/openshift/ocp-kea-dhcp/internal/resources"
 )
 
@@ -126,13 +127,18 @@ func (r *rolloutPair) newRevision(settings string, config func(i int)) {
 
 func (r *rolloutPair) Observe(i int) harollout.Observation {
 	if out, err := r.run("inspect", "-f", "{{.State.Running}}", r.name(i)); err != nil || strings.TrimSpace(out) != "true" {
-		return harollout.Observation{NotRunning: "the container is not running"}
+		return harollout.Observation{NotRunning: containerNotRunning}
 	}
 	s, err := r.status(i)
 	if err != nil {
 		return harollout.Observation{NoAnswer: true}
 	}
 	return harollout.Observation{Status: s}
+}
+
+// LeaseFiles is for pods of an earlier release, which this pair never has.
+func (r *rolloutPair) LeaseFiles(int) (*leasefile.Snapshot, error) {
+	return nil, &leasefile.Unavailable{Reason: "every server of this pair can be asked"}
 }
 
 // Leases runs the operator's lease count script in the container.

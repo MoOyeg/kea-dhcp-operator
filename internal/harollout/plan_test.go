@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/openshift/ocp-kea-dhcp/internal/health"
+	"github.com/openshift/ocp-kea-dhcp/internal/leasefile"
 )
 
 const (
@@ -77,6 +78,17 @@ type pair struct {
 	leases   map[int]int
 	leaseErr map[int]error
 	asked    int
+	// files are the servers' lease files, fileErr why they could not be
+	// read, and read the ordinals whose files were read, in order.
+	files   map[int]*leasefile.Snapshot
+	fileErr map[int]error
+	read    []int
+}
+
+func (p *pair) LeaseFiles(i int) (*leasefile.Snapshot, error) {
+	p.asked++
+	p.read = append(p.read, i)
+	return p.files[i], p.fileErr[i]
 }
 
 func (p *pair) Observe(i int) Observation { p.asked++; return p.obs[i] }
@@ -168,7 +180,7 @@ func TestDecide(t *testing.T) {
 			pair:      pair{obs: map[int]Observation{0: alone(), 1: alone()}},
 			partition: 2, phase: Waiting, reason: ReasonLeaseHolderNotConfirmed, says: "Nothing shows that they hold the same leases"},
 		{name: "communication recovery", in: Input{Pods: pods(old, old), Observed: true, Partition: 2},
-			pair:      pair{obs: map[int]Observation{0: kea(lb, "communication-recovery", lb, true), 1: kea(lb, "communication-recovery", lb, true)}},
+			pair:      pair{obs: map[int]Observation{0: kea(lb, haStateCommunicationRecovery, lb, true), 1: kea(lb, haStateCommunicationRecovery, lb, true)}},
 			partition: 2, phase: Waiting, reason: ReasonLeaseHolderNotConfirmed},
 		{name: "one side has lost the other", in: Input{Pods: pods(old, old), Observed: true, Partition: 2},
 			pair:      pair{obs: map[int]Observation{0: together(lb), 1: kea(lb, lb, lb, true)}},
@@ -332,7 +344,7 @@ func TestDecide(t *testing.T) {
 // and every lease count: the old pod is cleared in exactly one situation,
 // both serving together with the replacement holding the leases.
 func TestNoStateOfTheReplacementClearsTheLeaseHolder(t *testing.T) {
-	states := []string{waiting, syncing, haReady, lb, down, "communication-recovery", "in-maintenance", "partner-in-maintenance", "terminated", "backup", ""}
+	states := []string{waiting, syncing, haReady, lb, down, haStateCommunicationRecovery, "in-maintenance", "partner-in-maintenance", "terminated", "backup", ""}
 	servers := map[string]Observation{
 		"not running": {NotRunning: exited}, "no answer": {NoAnswer: true}, "unknown": {Err: "exec failed"}, "disabled": disabledByUser(),
 	}

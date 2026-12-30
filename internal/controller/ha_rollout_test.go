@@ -41,6 +41,9 @@ import (
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
 	"github.com/openshift/ocp-kea-dhcp/internal/harollout"
 	"github.com/openshift/ocp-kea-dhcp/internal/health"
+	"github.com/openshift/ocp-kea-dhcp/internal/kea"
+	"github.com/openshift/ocp-kea-dhcp/internal/leasefile"
+	lt "github.com/openshift/ocp-kea-dhcp/internal/leasefile/leasefiletest"
 	"github.com/openshift/ocp-kea-dhcp/internal/resources"
 )
 
@@ -73,6 +76,16 @@ type simKea struct {
 	// denied: the operator may not exec into the pod.
 	denied bool
 	leases int
+	// legacy: the pod was rendered before template revision 6 and has no
+	// probe control socket. started is when its Kea container started, and
+	// config the configuration its init container wrote.
+	legacy  bool
+	started time.Time
+	config  []byte
+	// rows, when set, are the rows of the server's lease file instead of one
+	// row per lease; inspect, when set, is what reading the files prints.
+	rows    func(now int64) []string
+	inspect func(now int64) ([]byte, error)
 
 	// What the server reports, derived by rolloutWorld.settle.
 	state, sees string
@@ -96,6 +109,13 @@ type rolloutWorld struct {
 	templates map[string]corev1.PodTemplateSpec
 	uids      int
 	execs     int
+	// quiet is how long ago a client last obtained or renewed a lease, which
+	// both servers recorded. With noClients none comes while time passes, and
+	// aged is for how long that has been so.
+	quiet, aged time.Duration
+	noClients   bool
+	// inspected lists the lease file readings: pod and path.
+	inspected []string
 }
 
 // statefulSetGenerations sets metadata.generation and a UID on StatefulSet
@@ -133,7 +153,7 @@ func newRolloutWorld(t *testing.T, server *keav1alpha1.KeaDhcp4Server) *rolloutW
 	c := fake.NewClientBuilder().WithScheme(controllerTestScheme(t)).
 		WithStatusSubresource(&keav1alpha1.KeaDhcp4Server{}, &appsv1.StatefulSet{}).
 		WithObjects(server).WithInterceptorFuncs(statefulSetGenerations()).Build()
-	w := &rolloutWorld{t: t, c: c, mode: mode, kea: map[string]*simKea{}, link: true, sync: true,
+	w := &rolloutWorld{t: t, c: c, mode: mode, kea: map[string]*simKea{}, link: true, sync: true, quiet: time.Minute,
 		templates: map[string]corev1.PodTemplateSpec{}, now: time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)}
 	w.startOperator()
 	w.steps(4)
@@ -334,13 +354,57 @@ func (w *rolloutWorld) createPod(sts *appsv1.StatefulSet, ordinal int, revision 
 		w.t.Fatal(err)
 	}
 	// A new pod starts with an empty lease file.
-	w.kea[pod.Name] = &simKea{fresh: true}
+	w.kea[pod.Name] = &simKea{fresh: true, started: w.now, legacy: !hasProbeSocket(pod, testComponent4), config: w.configOf(pod, ordinal)}
 }
 
-// deletePod is what kubectl delete pod does.
-func (w *rolloutWorld) deletePod(ordinal int) {
+// configOf returns the configuration the init container of a pod selects:
+// that of its ordinal's ConfigMap.
+func (w *rolloutWorld) configOf(pod *corev1.Pod, ordinal int) []byte {
 	w.t.Helper()
-	p := w.pods()[ordinal]
+	for _, v := range pod.Spec.Volumes {
+		if v.Name != fmt.Sprintf("kea-config-%d", ordinal) || v.ConfigMap == nil {
+			continue
+		}
+		cm := &corev1.ConfigMap{}
+		if err := w.c.Get(context.Background(), types.NamespacedName{Name: v.ConfigMap.Name, Namespace: pod.Namespace}, cm); err != nil {
+			w.t.Fatalf("the ConfigMap pod %s mounts: %v", pod.Name, err)
+		}
+		return []byte(cm.Data[resources.ConfigFileName(testComponent4)])
+	}
+	w.t.Fatalf("pod %s mounts no configuration for ordinal %d", pod.Name, ordinal)
+	return nil
+}
+
+// sameWire reports whether two servers' configurations let them talk.
+func sameWire(a, b *simKea) bool {
+	wa, errA := kea.HAWireSettings(a.config)
+	wb, errB := kea.HAWireSettings(b.config)
+	return errA == nil && errB == nil && wa == wb
+}
+
+// leaseRows are the rows of a server's lease file at now: one per lease, the
+// same on every server that holds the lease, the last one obtained w.quiet
+// ago and the others half an hour ago.
+func (w *rolloutWorld) leaseRows(k *simKea, now int64) []string {
+	if k.rows != nil {
+		return k.rows(now)
+	}
+	rows := make([]string, 0, k.leases)
+	for i := 0; i < k.leases; i++ {
+		obtained := now - 1800 - int64(w.aged/time.Second)
+		if i == testLeases-1 {
+			obtained = now - int64(w.quiet/time.Second)
+		}
+		rows = append(rows, lt.Row(fmt.Sprintf("192.0.2.%d", 10+i), i, 3600, obtained+3600))
+	}
+	return rows
+}
+
+// deleteReplacement is what kubectl delete pod does to the pod a rollout
+// replaces first, the one with the highest ordinal.
+func (w *rolloutWorld) deleteReplacement() {
+	w.t.Helper()
+	p := w.pods()[1]
 	if err := w.c.Delete(context.Background(), p); err != nil {
 		w.t.Fatal(err)
 	}
@@ -358,8 +422,15 @@ func (w *rolloutWorld) settle() {
 			return false
 		}
 		ka, kb := w.kea[a.Name], w.kea[b.Name]
-		return ka.crash == "" && kb.crash == "" &&
-			a.Annotations[resources.HAPeerSettingsAnnotation] == b.Annotations[resources.HAPeerSettingsAnnotation]
+		if ka.crash != "" || kb.crash != "" {
+			return false
+		}
+		sa, sb := a.Annotations[resources.HAPeerSettingsAnnotation], b.Annotations[resources.HAPeerSettingsAnnotation]
+		if ka.legacy || kb.legacy {
+			// A pod from before the annotation: what its configuration says.
+			return sameWire(ka, kb)
+		}
+		return sa == sb
 	}
 	for i, j := range map[int]int{0: 1, 1: 0} {
 		p := pods[i]
@@ -389,11 +460,15 @@ func (w *rolloutWorld) settle() {
 	// leases it could not send.
 	for _, p := range pods {
 		k := w.kea[p.Name]
-		cs := corev1.ContainerStatus{Name: testComponent4, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}
+		cs := corev1.ContainerStatus{Name: testComponent4, State: corev1.ContainerState{
+			Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(k.started)}}}
 		ready := corev1.ConditionFalse
 		if k.crash != "" {
 			cs.State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: k.crash}}
 			cs.RestartCount = 5
+		} else if k.legacy {
+			// No readiness probe: ready as soon as the container runs.
+			ready = corev1.ConditionTrue
 		} else if s, err := health.Parse(w.statusGet(k)); err == nil && health.Assess(s, true, true).Ready {
 			ready = corev1.ConditionTrue
 		}
@@ -437,6 +512,18 @@ func (w *rolloutWorld) Exec(_ context.Context, _, pod, container string, command
 		return nil, fmt.Errorf("no pod %s", pod)
 	case k.denied:
 		return nil, apierrors.NewForbidden(corev1.Resource("pods/exec"), pod, errors.New("not allowed"))
+	case reflect.DeepEqual(command, []string{"cat", "/etc/kea/kea-dhcp4.conf"}):
+		return k.config, nil
+	case len(command) == 5 && reflect.DeepEqual(command[:4], leasefile.InspectCommand("")[:4]):
+		w.inspected = append(w.inspected, pod+" "+command[4])
+		now := w.now.Unix()
+		if k.inspect != nil {
+			return k.inspect(now)
+		}
+		return lt.Output(now, map[string]string{lt.Current: lt.File(w.leaseRows(k, now)...)}), nil
+	case k.legacy:
+		// Nothing listens on the probe control socket's port.
+		return nil, errors.New("command terminated with exit code 1: wget: can't connect to remote host (127.0.0.1): Connection refused")
 	case reflect.DeepEqual(command, health.StatusCommand(health.Port(container))):
 		return w.statusGet(k), nil
 	case reflect.DeepEqual(command, health.LeaseCountCommand()):
@@ -637,7 +724,7 @@ func TestHARolloutProlongedCommunicationFailure(t *testing.T) {
 	w.wantCondition(condTrue, harollout.ReasonReplacementMissingLeases, "Delete pod "+w.podName(1))
 
 	// What the condition asks for: the pod starts again and synchronizes.
-	w.deletePod(1)
+	w.deleteReplacement()
 	w.steps(8)
 	w.wantDone(pod0, pod1)
 }
@@ -781,23 +868,26 @@ func TestHARolloutSynchronizationDisabled(t *testing.T) {
 func TestHARolloutWithoutAWayToAskTheServers(t *testing.T) {
 	for name, tc := range map[string]struct {
 		hide func(w *rolloutWorld)
-		says string
+		says []string
 	}{
-		"exec denied": {says: "not allowed to exec", hide: func(w *rolloutWorld) {
+		"exec denied": {says: []string{"not allowed to exec", "Nothing shows"}, hide: func(w *rolloutWorld) {
 			for _, k := range w.kea {
 				k.denied = true
 			}
 		}},
-		"pods of an earlier release": {says: "before template revision 6", hide: func(w *rolloutWorld) {
-			for _, p := range w.pods() {
-				for i := range p.Spec.Containers {
-					p.Spec.Containers[i].ReadinessProbe = nil
+		// Their lease files would do, but the operator may not read them.
+		"pods of an earlier release, exec denied": {says: []string{"before template revision 6", "could not be read from its configuration"},
+			hide: func(w *rolloutWorld) {
+				for _, p := range w.pods() {
+					for i := range p.Spec.Containers {
+						p.Spec.Containers[i].ReadinessProbe = nil
+					}
+					if err := w.c.Update(context.Background(), p); err != nil {
+						t.Fatal(err)
+					}
+					w.kea[p.Name].legacy, w.kea[p.Name].denied = true, true
 				}
-				if err := w.c.Update(context.Background(), p); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}},
+			}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newRolloutWorld(t, haDhcp4Server(2))
@@ -810,7 +900,7 @@ func TestHARolloutWithoutAWayToAskTheServers(t *testing.T) {
 				w.now = w.now.Add(time.Hour)
 				w.step()
 			}
-			w.wantCondition(condTrue, harollout.ReasonLeaseHolderNotConfirmed, tc.says, "Nothing shows", resources.ApproveLeaseLossAnnotation)
+			w.wantCondition(condTrue, harollout.ReasonLeaseHolderNotConfirmed, append(tc.says, resources.ApproveLeaseLossAnnotation)...)
 			if w.uid(0) != pod0 || w.uid(1) != pod1 || w.partition() != 2 {
 				t.Fatalf("pod 0 replaced %t, pod 1 replaced %t, partition %d", w.uid(0) != pod0, w.uid(1) != pod1, w.partition())
 			}
@@ -877,7 +967,7 @@ func TestHARolloutSurvivesOperatorRestarts(t *testing.T) {
 	// The replacement starts again and joins; the operator restarts right
 	// after clearing the lease holder, and again while the last pod joins.
 	w.link = true
-	w.deletePod(1)
+	w.deleteReplacement()
 	w.step()
 	w.reconcile()
 	restart("with the second pod cleared and not yet deleted", 0)

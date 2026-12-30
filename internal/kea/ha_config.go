@@ -107,7 +107,7 @@ func peerEndpoint(rawURL string, defaultPort int32) (string, int32, error) {
 		return "", 0, fmt.Errorf("invalid URL %q", rawURL)
 	}
 	if u.Port() == "" {
-		if u.Scheme == "https" {
+		if u.Scheme == schemeHTTPS {
 			return u.Hostname(), 443, nil
 		}
 		return u.Hostname(), 80, nil
