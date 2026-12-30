@@ -234,21 +234,28 @@ func (r *rolloutPair) roll(timeout time.Duration) []string {
 }
 
 // hold reconciles for d and fails when the partition leaves want. It
-// returns the last plan and every reason seen.
+// returns every reason seen and the plan of the first reconcile that began
+// once d had passed, so what the caller checks is what the operator decides
+// after the whole window, not just before its end. A window that counts
+// from a replacement uses holdReplacement.
 func (r *rolloutPair) hold(d time.Duration, want int) (harollout.Plan, map[string]bool) {
 	r.t.Helper()
 	seen := map[string]bool{}
-	var plan harollout.Plan
-	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(300 * time.Millisecond) {
-		plan = r.decide()
+	end := time.Now().Add(d)
+	for {
+		at := time.Now()
+		plan := r.decide()
 		seen[plan.Reason] = true
 		if plan.Partition != want {
 			r.t.Fatalf("partition %d, want it held at %d: %s/%s: %s (HA states %s, %s)",
 				plan.Partition, want, plan.Phase, plan.Reason, plan.Message, r.state(0), r.state(1))
 		}
+		if !at.Before(end) {
+			return plan, seen
+		}
 		r.statefulSet()
+		time.Sleep(300 * time.Millisecond)
 	}
-	return plan, seen
 }
 
 // replacementStart bounds the time from the start of holdReplacement to the
