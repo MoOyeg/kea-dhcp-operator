@@ -6,9 +6,9 @@
     "deployment-nad": "a44f2507ec52c469b612c859b17b55a4637dabdbf1139ddf2a39a338327019ff",
     "deployment-nad-credentials": "793d1a7889d1bc42fb07c07c8f3cd46cc8bc0e52bdb9c0e4a2549690d4f60f8c",
     "deployment-stork": "35ebdc85e21d08b6a33a6e71c69f86341735afb6f1c796409d99159bbf5e8525",
-    "statefulset": "8349b1e97b08057944442abd2c97cc868bc423ed6984f25b344a041ad97585e2",
-    "statefulset-credentials": "696521e08b8de03c82efeffd87fb6de2ce16e1fb24727fcd1cf900c73db3a0d1",
-    "statefulset-nad": "137dda374dab298d7596b11d10e35f2b5e5d96cc2c5973e7ecf4e5548ae23615",
-    "statefulset-stork": "5e3851ac15bb5236a5b2782f6154b99a49b1bb3be4abb6f57474037b07a6b261"
+    "statefulset": "821f1420376889b2b05d1a149d52078054f7c8c312dc26d863429e19ff96642b",
+    "statefulset-credentials": "4c923cdc81818b47b76cf7573b2a69583142bc35a06eba0bf7c102207f6c7a34",
+    "statefulset-nad": "b4992f9616bef26a41b2fbccef60b39d353854121fb52e27329b18ca56cb3760",
+    "statefulset-stork": "66463355af6a874014e4df6fccfc4de1cefb3828218c10f980145c4b4b969df9"
   }
 }

@@ -369,7 +369,9 @@ To change the mode during a maintenance window:
 
 ### Upgrading the operator with memfile leases
 
-When an operator release changes how HA pods are rendered, the StatefulSet would normally roll both peers a few seconds apart, and the replacement peers would synchronize from each other with no leases left. The operator keeps the existing pod template of memfile workloads instead and reports `RestartPending=True`; see [Operator upgrades and memfile leases](crds.md#operator-upgrades-and-memfile-leases). To apply the new template without losing leases, export the leases from one peer, approve the restart, then import them into each new pod as described in [Preserving memfile leases](#preserving-memfile-leases).
+When an operator release changes how HA pods are rendered, the StatefulSet rolls both peers. The operator does not start that on its own for memfile workloads: it keeps their existing pod template and reports `RestartPending=True`; see [Operator upgrades and memfile leases](crds.md#operator-upgrades-and-memfile-leases).
+
+From template revision 6 on, a rolling update replaces one peer at a time and waits until the new peer has fetched the leases from the other; see [Readiness of an HA server](health.md#readiness-of-an-ha-server). That also holds for the update that moves a pair to revision 6, because the new pods carry the rule. It does not hold when the old and the new peer cannot reach each other during the update, for example when the same change moves the HA listener port or its TLS settings. In that case, and whenever losing the leases is not acceptable, export the leases from one peer first, approve the restart, then import them into each new pod as described in [Preserving memfile leases](#preserving-memfile-leases).
 
 ### If the target does not start
 

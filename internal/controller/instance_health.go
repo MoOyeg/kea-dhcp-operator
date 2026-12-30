@@ -171,13 +171,13 @@ type instanceCollector struct {
 }
 
 // collect returns the status of each pod, in order.
-func (c instanceCollector) collect(ctx context.Context, pods []rolloutPod, component string) []keav1alpha1.InstanceStatus {
+func (c instanceCollector) collect(ctx context.Context, pods []rolloutPod, component string, ha bool) []keav1alpha1.InstanceStatus {
 	if len(pods) == 0 {
 		return nil
 	}
 	out := make([]keav1alpha1.InstanceStatus, 0, len(pods))
 	for _, p := range pods {
-		out = append(out, c.instance(ctx, p.pod, component))
+		out = append(out, c.instance(ctx, p.pod, component, ha))
 	}
 	return out
 }
@@ -247,7 +247,7 @@ func (c instanceCollector) controls(ctx context.Context, workload client.Object,
 }
 
 // instance collects one pod's status.
-func (c instanceCollector) instance(ctx context.Context, pod *corev1.Pod, component string) keav1alpha1.InstanceStatus {
+func (c instanceCollector) instance(ctx context.Context, pod *corev1.Pod, component string, ha bool) keav1alpha1.InstanceStatus {
 	st := keav1alpha1.InstanceStatus{Pod: pod.Name, ObservedTime: c.now().UTC().Format(time.RFC3339)}
 	notReady := func(reason, msg string) keav1alpha1.InstanceStatus {
 		st.Health, st.Reason, st.Message = keav1alpha1.InstanceHealthNotReady, reason, msg
@@ -283,7 +283,7 @@ func (c instanceCollector) instance(ctx context.Context, pod *corev1.Pod, compon
 	if err != nil {
 		return unknown(reasonStatusCollectionFailed, err.Error())
 	}
-	if a := health.Assess(s, health.ChecksDHCPService(component)); !a.Ready {
+	if a := health.Assess(s, health.ChecksDHCPService(component), ha); !a.Ready {
 		notReady(a.Reason, a.Message)
 	} else {
 		st.Health = keav1alpha1.InstanceHealthReady
@@ -347,6 +347,8 @@ var notReadyPriority = []string{
 	health.ReasonDatabaseUnavailable,
 	health.ReasonSocketsNotReady,
 	health.ReasonServiceDisabled,
+	health.ReasonHAStateUnknown,
+	health.ReasonHAJoining,
 }
 
 // readyCondition decides the Ready condition from the workload's ready
@@ -483,7 +485,7 @@ func reportHealth(ctx context.Context, c instanceCollector, workload client.Obje
 		}
 		return 0
 	}
-	collected := c.collect(ctx, pods, component)
+	collected := c.collect(ctx, pods, component, ha)
 	*instances = collected
 	status, reason, msg := readyCondition(readyReplicas, desired, collected)
 	setCondition(conditions, keav1alpha1.ConditionTypeReady, status, reason, msg)

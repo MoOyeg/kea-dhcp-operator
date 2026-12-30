@@ -43,6 +43,8 @@ package resources
 //     and readiness probes against a loopback probe control socket, which
 //     the rendered configuration gains (see internal/health), and report
 //     the end of Kea's log as their termination message when Kea fails.
+//     The readiness probe of a server with an HA relationship also waits
+//     until the server has joined its partner (health.ReadinessCommand).
 const TemplateRevision = "6"
 
 // LegacyTemplateRevision is the revision of workloads created before the
