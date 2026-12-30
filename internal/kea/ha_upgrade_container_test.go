@@ -146,6 +146,10 @@ type upgradePair struct {
 
 	// truth is the address each client holds, by client number.
 	truth map[int]string
+
+	// first is what the next decision reads of a server instead of asking
+	// it, by ordinal; see firstAnswer.
+	first map[int]harollout.Observation
 }
 
 func newUpgradePair(t *testing.T, k keaContainers, extra string) *upgradePair {
@@ -369,6 +373,9 @@ func (p *upgradePair) runningConfig(i int) ([]byte, error) {
 }
 
 func (p *upgradePair) Observe(i int) harollout.Observation {
+	if o, ok := p.first[i]; ok {
+		return o
+	}
 	if p.started(i).IsZero() {
 		return harollout.Observation{NotRunning: containerNotRunning}
 	}
@@ -455,8 +462,33 @@ func (p *upgradePair) decide() harollout.Plan {
 		in.Pods = append(in.Pods, pod)
 	}
 	plan := harollout.Decide(in, p)
+	p.first = nil
 	p.partition = plan.Partition
 	return plan
+}
+
+// firstAnswer has the next decision read server i as it first answers the
+// operator's status command, which it waits for. A decision reads both
+// pods' configurations and lease files, and under load takes longer than
+// a state Kea leaves after haMaxResponseDelay: without this, the first
+// decision may read a replacement only after it has stopped waiting for its
+// partner. A reconcile set off by the pod's start reads it that soon.
+func (p *upgradePair) firstAnswer(i int, timeout time.Duration) harollout.Observation {
+	p.t.Helper()
+	for end := time.Now().Add(timeout); ; time.Sleep(100 * time.Millisecond) {
+		// Observe without first asking podman whether the container runs:
+		// a server that answers does.
+		if out, err := p.exec(i, health.StatusCommand(health.PortDhcp4)); err == nil {
+			if s, err := health.Parse(out); err == nil && len(s.Args.HA) > 0 {
+				o := harollout.Observation{Status: s}
+				p.first = map[int]harollout.Observation{i: o}
+				return o
+			}
+		}
+		if time.Now().After(end) {
+			p.t.Fatalf("server %d did not report an HA state within %s", i, timeout)
+		}
+	}
 }
 
 // newRevision is the new pod template stored in the StatefulSet with every
@@ -1043,6 +1075,13 @@ func upgradeCommunicationLost(t *testing.T, k keaContainers) {
 		t.Fatalf("replaced %v before the isolation window, want the first pod", p.replaced)
 	}
 	replaced := time.Now()
+	// The first decision reads the replacement as it first answers, which
+	// must be before it stops waiting for its partner.
+	state := p.firstAnswer(1, 30*time.Second).Status.Args.HA[0].Servers.Local.State
+	t.Logf("the replacement first answered %s after it was created, in HA state %s", time.Since(replaced).Round(100*time.Millisecond), state)
+	if !health.HAJoining(state) {
+		t.Fatalf("the replacement first answered in HA state %s, which is not one of a server that joins", state)
+	}
 	plan, seen := p.hold(isolation, 1)
 	t.Logf("while cut off, %s after the replacement started: the replacement is in HA state %s, reasons %v",
 		time.Since(replaced).Round(100*time.Millisecond), p.state(1), seen)
@@ -1234,10 +1273,21 @@ func upgradeLeaseHolderRestarted(t *testing.T, k keaContainers) {
 	p.wantFiles(0)
 
 	// A client obtains a lease right away. Both servers record it, and it
-	// is too soon after the restart to show anything.
+	// is too soon after the restart to show anything. Under load, the
+	// decisions above can take up most of the minute after the restart, so
+	// Kea is restarted again for this lease to be obtained well within it.
+	before := p.started(0)
+	if out, err := p.run("restart", "-t", "1", p.containerName(0)); err != nil {
+		t.Fatalf("restarting Kea in pod 0 again: %v\n%s", err, out)
+	}
 	restarted := p.started(0)
+	if !restarted.After(before) {
+		t.Fatalf("Kea in pod 0 started at %s and, restarted again, at %s", before.Format(time.TimeOnly), restarted.Format(time.TimeOnly))
+	}
 	p.obtain(60*time.Second, 300)
-	if since := time.Since(restarted); since > 50*time.Second {
+	since := time.Since(restarted)
+	t.Logf("the first lease after the second restart came %s after it", since.Round(100*time.Millisecond))
+	if since > 50*time.Second {
 		t.Fatalf("the first lease after the restart took %s; the test needs it within a minute of the restart", since)
 	}
 	plan, seen = p.hold(3*time.Second, 2)
