@@ -231,8 +231,8 @@ An approval covers only the revision it names; a later rotation is held again. T
 
 The DHCPv4 and DHCPv6 servers keep their rendered configuration in objects named after what is in them, so a pod only ever reads the configuration its pod template names:
 
-| Object | Standalone | HA (one per ordinal) |
-|--------|------------|----------------------|
+| Object | Standalone, and every DHCPv6 server | DHCPv4 with HA (one per ordinal) |
+|--------|-------------------------------------|----------------------------------|
 | ConfigMap, placeholders instead of credentials | `<cr>-<component>-<config revision>` | `<cr>-<component>-<ordinal>-<config revision>` |
 | Secret, credentials rendered in (only when credentials are referenced) | `<cr>-<component>-config-<config revision>-<credentials revision>` | `<cr>-<component>-config-<ordinal>-<config revision>-<credentials revision>` |
 
@@ -503,8 +503,8 @@ The operator creates the following resources for an HA deployment:
 
 ```
 KeaDhcp4Server "dhcp4-ha" (replicas: 2)
-  ├── ConfigMap "dhcp4-ha-dhcp4-0"     (this-server-name: server1)
-  ├── ConfigMap "dhcp4-ha-dhcp4-1"     (this-server-name: server2)
+  ├── ConfigMap "dhcp4-ha-dhcp4-0-<config revision>"   (this-server-name: server1)
+  ├── ConfigMap "dhcp4-ha-dhcp4-1-<config revision>"   (this-server-name: server2)
   ├── Service "dhcp4-ha-dhcp4-hl"      (headless, ClusterIP: None)
   ├── StatefulSet "dhcp4-ha-dhcp4"
   │     ├── Pod "dhcp4-ha-dhcp4-0"     (init: copies ConfigMap-0, resolves DNS)
