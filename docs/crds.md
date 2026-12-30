@@ -61,7 +61,7 @@ Manages a **Kea DHCPv4 server** (`kea-dhcp4` daemon).
 | `readyReplicas` | Number of ready pods |
 | `configHash` | SHA-256 hash of the rendered configuration |
 | `configMapRef` | Name of the ConfigMap containing the config |
-| `conditions` | `Ready`, `ConfigurationValid`, `Progressing`, and `Degraded` when something blocks the requested configuration. An HA pair with leases in its pods also has `RolloutBlocked`; see [Rolling updates of an HA pair](ha.md#rolling-updates-of-an-ha-pair) |
+| `conditions` | `Ready`, `ConfigurationValid`, `Progressing`, and `Degraded` when something blocks the requested configuration. A DHCPv4 HA pair with leases in its pods also has `RolloutBlocked`, which a `KeaDhcp6Server` never has; see [Rolling updates of an HA pair](ha.md#rolling-updates-of-an-ha-pair) |
 
 When the spec cannot be rendered or run, `ConfigurationValid=False` names the
 reason (`RenderError` and, for `KeaControlAgent`, `ImageRequired` or
@@ -244,7 +244,7 @@ A workload last written by v0.0.35 or earlier has no record of the spec generati
 - Workloads with a database lease backend move to revision 5 at once. Their pods roll once.
 - Memfile workloads keep their old template and report `RestartPending=True`, so they stay exposed to the crash loop until they move to revision 5. Approve the restart (after preserving the leases if they matter), or let the next spec or configuration change apply it. Until then, recover a pod that loops with `DHCP4_ALREADY_RUNNING` by deleting it.
 
-**Template revision 6 (health probes).** The DHCPv4, DHCPv6 and DHCP-DDNS containers get startup, liveness and readiness probes, and the rendered configuration gains a loopback probe control socket; see [Health probes and status](health.md). Database-backed workloads roll once. Memfile workloads keep their template and report `RestartPending=True`; the configuration change from the probe socket alone does not restart them. The readiness probe of a server with high availability also waits until the server has joined its partner; see [Readiness of an HA server](health.md#readiness-of-an-ha-server). The operator steps the rolling update of a DHCPv4 HA pair whose leases live in its pods: it replaces one peer and clears the other only when the new one serves with it and holds the leases, and reports `RolloutBlocked` when that does not happen; see [Rolling updates of an HA pair](ha.md#rolling-updates-of-an-ha-pair). The pods of such a pair record the HA settings they were started with in the `kea.openshift.io/ha-peer-settings` annotation. The update that moves a memfile pair from an earlier revision to revision 6 is stepped on the earlier pods' lease files, because the operator cannot ask those pods what they hold; it needs the lease export and import only when the files do not show that every lease is kept. See [Pods of an earlier release](ha.md#pods-of-an-earlier-release).
+**Template revision 6 (health probes).** The DHCPv4, DHCPv6 and DHCP-DDNS containers get startup, liveness and readiness probes, and the rendered configuration gains a loopback probe control socket; see [Health probes and status](health.md). Database-backed workloads roll once. Memfile workloads keep their template and report `RestartPending=True`; the configuration change from the probe socket alone does not restart them. The readiness probe of a server with high availability also waits until the server has joined its partner; see [Readiness of an HA server](health.md#readiness-of-an-ha-server). The operator steps the rolling update of a DHCPv4 HA pair whose leases live in its pods (DHCPv6 servers are not stepped): it replaces one peer and clears the other only when the new one serves with it and holds the leases, and reports `RolloutBlocked` when that does not happen; see [Rolling updates of an HA pair](ha.md#rolling-updates-of-an-ha-pair). The pods of such a pair record the HA settings they were started with in the `kea.openshift.io/ha-peer-settings` annotation. The update that moves a memfile DHCPv4 pair from an earlier revision to revision 6 is stepped on the earlier pods' lease files, because the operator cannot ask those pods what they hold; it needs the lease export and import only when the files do not show that every lease is kept. See [Pods of an earlier release](ha.md#pods-of-an-earlier-release).
 
 Upgrading the operator never restarts pods to start tracking credentials: workloads created by an earlier release adopt their current revision, recorded on the Deployment or StatefulSet object, without a pod template change. A Secret rotated before the upgrade is therefore not detected until it changes again.
 
@@ -445,7 +445,7 @@ Each section is optional. Only specified components are deployed.
 
 ## High Availability
 
-HA is configured via the `high-availability` field on KeaDhcp4Server (DHCPv6 HA is not yet supported). When set, the operator automatically:
+HA is configured via the `high-availability` field. The operator manages an HA pair only for a KeaDhcp4Server; see the end of this list for a KeaDhcp6Server. When the field is set on a KeaDhcp4Server, the operator automatically:
 
 1. Injects `libdhcp_lease_cmds.so` (required for lease synchronization)
 2. Injects `libdhcp_ha.so` with the HA configuration
@@ -456,6 +456,8 @@ HA is configured via the `high-availability` field on KeaDhcp4Server (DHCPv6 HA 
 7. Fills in peer URLs with the HA listener's port (see [HA Listener Port and HTTP Control Sockets](#ha-listener-port-and-http-control-sockets)); Kea binds the HA listener to this server's peer URL, which the init container points at the pod IP
 8. Injects **pod anti-affinity** so primary and secondary pods are scheduled on different nodes (preferred/soft constraint)
 9. Supports **static peer addresses** — use the `address` field on each peer to assign fixed IPs on the NAD interface (must be in the subnet but outside the DHCP pool)
+
+A KeaDhcp6Server gets only the hooks (items 1 and 2) and the HA listener's port in its peer URLs. It accepts `high-availability` only with one replica and stays a one-pod Deployment, so each DHCPv6 peer is its own KeaDhcp6Server, which names itself in `this-server-name`. Set the `url` of every peer: a URL left empty is filled with the name of a StatefulSet pod, which a DHCPv6 server does not have. From template revision 6 on, its readiness follows the [HA rule](health.md#readiness-of-an-ha-server), and the operator does not step its rolling updates.
 
 ### Modes
 
