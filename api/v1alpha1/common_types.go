@@ -736,6 +736,14 @@ const (
 	// the latest one rolls out or fails. Its observedGeneration is the
 	// generation of the resource it describes.
 	ConditionTypeConfigApplied = "ConfigurationApplied"
+
+	// ConditionTypeRolloutBlocked is reported by a DHCPv4 HA pair that keeps
+	// memfile leases in pod-local storage, whose pods the operator lets a
+	// rolling update replace one at a time. It is True when the next pod
+	// cannot be replaced without losing leases and that will not change by
+	// itself; the reason and message say why and what to do. It is False
+	// while a rollout goes on and when none is pending.
+	ConditionTypeRolloutBlocked = "RolloutBlocked"
 )
 
 // Instance health values.

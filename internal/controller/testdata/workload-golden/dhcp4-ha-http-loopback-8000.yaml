@@ -4,6 +4,7 @@ metadata:
   annotations:
     kea.openshift.io/applied-generation: "0"
     kea.openshift.io/config-revision: e91128c624
+    kea.openshift.io/rollout-template: 96184b57f6
     kea.openshift.io/template-revision: "6"
   labels:
     app.kubernetes.io/component: dhcp4
@@ -35,6 +36,7 @@ spec:
     metadata:
       annotations:
         kea.openshift.io/config-hash: e91128c62455d5ac
+        kea.openshift.io/ha-peer-settings: d7c41b8f18
       labels:
         app.kubernetes.io/component: dhcp4
         app.kubernetes.io/instance: ha-test
@@ -91,6 +93,10 @@ spec:
               case "$s" in *'"status": "ready"'*) ;; *) echo 'DHCPSocketsNotReady: the DHCP sockets are not open'; exit 1;; esac
               case "$s" in *'"disabled-by-db-connection": [  ]'*) ;; *) echo 'DatabaseUnavailable: DHCP service is disabled until the database connection is restored'; exit 1;; esac
               case "$s" in *'"disabled-by-user": false'*) ;; *) echo 'ServiceDisabled: DHCP service was disabled by a dhcp-disable command'; exit 1;; esac
+              case "$s" in *'"state": "'*) ;; *) echo 'HAStateUnknown: status-get does not report the local HA state'; exit 1;; esac
+              case "$s" in *'"state": "waiting"'*) echo 'HAJoining: the server is joining its HA partner (HA state waiting) and does not serve clients yet'; exit 1;; esac
+              case "$s" in *'"state": "syncing"'*) echo 'HAJoining: the server is joining its HA partner (HA state syncing) and does not serve clients yet'; exit 1;; esac
+              case "$s" in *'"state": "ready"'*) echo 'HAJoining: the server is joining its HA partner (HA state ready) and does not serve clients yet'; exit 1;; esac
           failureThreshold: 3
           periodSeconds: 10
           successThreshold: 1

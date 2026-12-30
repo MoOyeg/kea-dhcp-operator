@@ -58,6 +58,8 @@ type StatefulSetParams struct {
 	ConfigHash         string
 	ImagePullSecrets   []corev1.LocalObjectReference
 	PodAnnotations     map[string]string
+	// HAPeerSettings is recorded on the pods as HAPeerSettingsAnnotation.
+	HAPeerSettings string
 	// ConfigMapNames maps ordinal index to ConfigMap name (e.g., 0 → "dhcp4-ha-dhcp4-0").
 	ConfigMapNames map[int]string
 	// PeerHostnameMap maps hostnames found in the config (headless DNS names) to
@@ -236,11 +238,14 @@ func BuildStatefulSet(p StatefulSetParams) *appsv1.StatefulSet {
 	}
 
 	// Pod annotations: merge user annotations with config hash.
-	podAnnotations := make(map[string]string, len(p.PodAnnotations)+1)
+	podAnnotations := make(map[string]string, len(p.PodAnnotations)+2)
 	for k, v := range p.PodAnnotations {
 		podAnnotations[k] = v
 	}
 	podAnnotations[ConfigHashAnnotation] = p.ConfigHash
+	if p.HAPeerSettings != "" {
+		podAnnotations[HAPeerSettingsAnnotation] = p.HAPeerSettings
+	}
 
 	// Init container: selects the correct config based on hostname ordinal,
 	// then resolves any HA peer hostnames to IPs (Kea can't resolve DNS in peer URLs).
@@ -371,7 +376,7 @@ ip_last=$((d + ordinal + 2)); `+
 		VolumeMounts:    mainVolumeMounts,
 		SecurityContext: securityContext,
 	}
-	withKeaProbes(&mainContainer, p.Component)
+	withKeaProbes(&mainContainer, p.Component, true)
 
 	containers := []corev1.Container{mainContainer}
 

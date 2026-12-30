@@ -193,6 +193,13 @@ func TestHAStatusDistinguishesDegradedFromUnknown(t *testing.T) {
 			p1.Name: inTouch[p1.Name],
 		}, wantReady: condFalse, wantReadyR: health.ReasonDatabaseUnavailable, wantHA: condFalse, wantHAR: reasonPeersInTouch,
 			wantInMsg: "database connection", wantHealth0: keav1alpha1.InstanceHealthNotReady, wantHA0: "hot-standby"},
+		// A replaced peer that is still fetching its partner's leases is not
+		// ready, as its readiness probe says; the pair is in touch.
+		{name: "new peer joining: not ready with its own reason", ready: 1, results: map[string]execResult{
+			p0.Name: {out: statusGetJSON("", haJSON("server1", "syncing", "server2", "partner-down", false, 1))},
+			p1.Name: {out: statusGetJSON("", haJSON("server2", "partner-down", "server1", "syncing", false, 1))},
+		}, wantReady: condFalse, wantReadyR: health.ReasonHAJoining, wantHA: condFalse, wantHAR: reasonPeersInTouch,
+			wantInMsg: "HA state syncing", wantHealth0: keav1alpha1.InstanceHealthNotReady, wantHA0: "syncing"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
