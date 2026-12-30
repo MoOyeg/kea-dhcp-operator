@@ -76,11 +76,30 @@ const (
 	// ConfigRevisionLabel marks a staged per-ordinal ConfigMap or Secret with
 	// the configuration revision it belongs to.
 	ConfigRevisionLabel = "kea.openshift.io/config-revision"
-	// ConfigRevisionAnnotation and PreviousConfigRevisionAnnotation sit on an
-	// HA StatefulSet and record the revision its template references and the
-	// one before it, which is kept for rollback.
+	// CredentialsRevisionLabel marks a staged configuration Secret with the
+	// (shortened) credentials revision rendered into it.
+	CredentialsRevisionLabel = "kea.openshift.io/credentials-revision"
+	// ConfigRevisionAnnotation and PreviousConfigRevisionAnnotation sit on a
+	// DHCP Deployment or StatefulSet and record the configuration revision its
+	// template references and the one before it, which is kept for rollback.
 	ConfigRevisionAnnotation         = "kea.openshift.io/config-revision"
 	PreviousConfigRevisionAnnotation = "kea.openshift.io/previous-config-revision"
+	// HAPeerSettingsAnnotation sits on the pods of an HA StatefulSet and
+	// identifies the HA settings two peers must share to reach each other
+	// (mode, peer names, roles and URLs, TLS). The operator compares it
+	// before it replaces a pod: a new pod whose settings differ from those
+	// its partner still runs could not fetch the partner's leases.
+	HAPeerSettingsAnnotation = "kea.openshift.io/ha-peer-settings"
+	// RolloutTemplateAnnotation sits on an HA StatefulSet and identifies the
+	// pod template the operator last stored in it. A different value on the
+	// next reconcile means the StatefulSet's status still describes the
+	// previous template. It is also the value ApproveLeaseLossAnnotation
+	// takes.
+	RolloutTemplateAnnotation = "kea.openshift.io/rollout-template"
+	// ApproveLeaseLossAnnotation goes on a KeaDhcp4Server. Setting it to the
+	// value a RolloutBlocked condition names lets that rollout of an HA pair
+	// go on without the operator checking that the leases are kept.
+	ApproveLeaseLossAnnotation = "kea.openshift.io/approve-lease-loss"
 	// OperatorAnnotationPrefix is the prefix of the annotations the operator
 	// owns on the objects it manages.
 	OperatorAnnotationPrefix = "kea.openshift.io/"
@@ -121,17 +140,20 @@ func DefaultCommandForComponent(component string) string {
 // DeploymentParams holds all parameters needed to build a Kea component
 // Deployment.
 type DeploymentParams struct {
-	Namespace          string
-	CRName             string
-	Component          string
-	Command            string // e.g. kea-dhcp4, kea-dhcp6, kea-ctrl-agent, kea-dhcp-ddns
-	ConfigFileName     string
-	ConfigMapName      string
-	Image              string
-	ImagePullPolicy    corev1.PullPolicy
-	Replicas           *int32
-	Resources          corev1.ResourceRequirements
-	HostNetwork        bool
+	Namespace       string
+	CRName          string
+	Component       string
+	Command         string // e.g. kea-dhcp4, kea-dhcp6, kea-ctrl-agent, kea-dhcp-ddns
+	ConfigFileName  string
+	ConfigMapName   string
+	Image           string
+	ImagePullPolicy corev1.PullPolicy
+	Replicas        *int32
+	Resources       corev1.ResourceRequirements
+	HostNetwork     bool
+	// HighAvailability is set when the server's configuration has an HA
+	// relationship (a DHCPv6 server, whose partner is another resource).
+	HighAvailability   bool
 	NodeSelector       map[string]string
 	Tolerations        []corev1.Toleration
 	Affinity           *corev1.Affinity
@@ -281,7 +303,7 @@ ip_last=$((d + 2)); `+
 		VolumeMounts:    volumeMounts,
 		SecurityContext: securityContext,
 	}
-	withKeaProbes(&container, p.Component)
+	withKeaProbes(&container, p.Component, p.HighAvailability)
 
 	containers := []corev1.Container{container}
 

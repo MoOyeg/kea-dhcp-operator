@@ -102,7 +102,7 @@ func TestProbesAgainstKea(t *testing.T) {
 				time.Sleep(300 * time.Millisecond)
 			}
 			for {
-				out, err := run(health.ReadinessCommand(component))
+				out, err := run(health.ReadinessCommand(component, false))
 				if err == nil {
 					break
 				}
@@ -121,7 +121,7 @@ func TestProbesAgainstKea(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%v\n%s", err, out)
 				}
-				return health.Assess(s, health.ChecksDHCPService(component))
+				return health.Assess(s, health.ChecksDHCPService(component), false)
 			}
 			if a := assess(); !a.Ready {
 				t.Fatalf("the operator reads a healthy server as %+v", a)
@@ -140,7 +140,7 @@ func TestProbesAgainstKea(t *testing.T) {
 				}
 			}
 			command("dhcp-disable")
-			out, err := run(health.ReadinessCommand(component))
+			out, err := run(health.ReadinessCommand(component, false))
 			if err == nil || !strings.HasPrefix(out, health.ReasonServiceDisabled+":") {
 				t.Errorf("readiness probe on a disabled server: err %v, output %q; want a failure starting %s:", err, out, health.ReasonServiceDisabled)
 			}
@@ -148,7 +148,7 @@ func TestProbesAgainstKea(t *testing.T) {
 				t.Errorf("the operator reads a disabled server as %+v", a)
 			}
 			command("dhcp-enable")
-			if out, err := run(health.ReadinessCommand(component)); err != nil {
+			if out, err := run(health.ReadinessCommand(component, false)); err != nil {
 				t.Errorf("readiness probe after dhcp-enable: %v\n%s", err, out)
 			}
 		})
@@ -165,14 +165,17 @@ func TestProbesAgainstKea(t *testing.T) {
 		if out, err := podman(append([]string{podmanExec, name}, health.LivenessCommand(health.PortDhcp4)...)...); err == nil {
 			t.Errorf("liveness probe succeeded without Kea: %s", out)
 		}
-		out, err := podman(append([]string{podmanExec, name}, health.ReadinessCommand(resources.ComponentDhcp4)...)...)
+		out, err := podman(append([]string{podmanExec, name}, health.ReadinessCommand(resources.ComponentDhcp4, false)...)...)
 		if err == nil || !strings.HasPrefix(out, health.ReasonNotResponding+":") {
 			t.Errorf("readiness probe without Kea: err %v, output %q", err, out)
 		}
 	})
 }
 
-const podmanExec = "exec"
+const (
+	podmanExec = "exec"
+	podmanRun  = "run"
+)
 
 func quoteAll(args []string) []string {
 	out := make([]string, len(args))

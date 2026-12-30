@@ -80,21 +80,37 @@ func secretKeyRefs(envVars []corev1.EnvVar) map[string]*secretRef {
 	return refs
 }
 
-// credentialsRevision resolves every Secret the env vars reference and
-// returns a token that changes whenever one of them is updated, deleted and
-// recreated, or replaced. It is built from Secret names, UIDs and
-// resourceVersions, never from Secret data, so it can sit in a pod template
-// annotation. Any update of a referenced Secret, metadata included, changes
-// it; that conservative choice means a rotation is never missed. An optional
-// Secret that does not exist contributes an "absent" marker, so its
-// disappearance and reappearance change the token as well.
+// credentialSnapshot is what one read of the referenced credential Secrets
+// gave: the values, and the revision of exactly the objects they came from.
+// Both always come from the same read of each Secret. They name and fill the
+// revision-specific configuration Secrets, so a revision can never be paired
+// with the values of another one, whatever changes between two reads.
+type credentialSnapshot struct {
+	// revision is "" when nothing is referenced; see readCredentials.
+	revision string
+	// values holds the value behind each credential env var, keyed by the
+	// "$NAME" placeholder the renderers put in the configuration. Nil when
+	// nothing is referenced, which means the component mounts its ConfigMap.
+	values map[string]string
+}
+
+// readCredentials reads every Secret the env vars reference, once each, and
+// returns their values together with a revision that changes whenever one of
+// them is updated, deleted and recreated, or replaced. The revision is built
+// from Secret names, UIDs and resourceVersions, never from Secret data, so it
+// can sit in a pod template annotation and in object names. Any update of a
+// referenced Secret, metadata included, changes it; that conservative choice
+// means a rotation is never missed. An optional Secret that does not exist
+// contributes an "absent" marker, so its disappearance and reappearance
+// change the revision as well, and its values resolve to "", as an unset env
+// var did.
 //
 // A missing required Secret or key returns an error wrapping
-// errCredentialsUnavailable. The token is "" when nothing is referenced.
-func credentialsRevision(ctx context.Context, c client.Reader, namespace string, envVars []corev1.EnvVar) (string, error) {
+// errCredentialsUnavailable.
+func readCredentials(ctx context.Context, c client.Reader, namespace string, envVars []corev1.EnvVar) (credentialSnapshot, error) {
 	refs := secretKeyRefs(envVars)
 	if len(refs) == 0 {
-		return "", nil
+		return credentialSnapshot{}, nil
 	}
 	names := make([]string, 0, len(refs))
 	for name := range refs {
@@ -102,28 +118,44 @@ func credentialsRevision(ctx context.Context, c client.Reader, namespace string,
 	}
 	sort.Strings(names)
 
+	secrets := make(map[string]*corev1.Secret, len(names))
 	entries := make([]string, 0, len(names))
 	for _, name := range names {
 		ref := refs[name]
 		secret := &corev1.Secret{}
 		if err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, secret); err != nil {
 			if !apierrors.IsNotFound(err) {
-				return "", fmt.Errorf("reading credential Secret %q: %w", name, err)
+				return credentialSnapshot{}, fmt.Errorf("reading credential Secret %q: %w", name, err)
 			}
 			if ref.required {
-				return "", fmt.Errorf("%w: Secret %q not found", errCredentialsUnavailable, name)
+				return credentialSnapshot{}, fmt.Errorf("%w: Secret %q not found", errCredentialsUnavailable, name)
 			}
 			entries = append(entries, name+"/absent")
 			continue
 		}
 		for _, key := range ref.keys {
 			if _, ok := secret.Data[key]; !ok {
-				return "", fmt.Errorf("%w: Secret %q has no key %q", errCredentialsUnavailable, name, key)
+				return credentialSnapshot{}, fmt.Errorf("%w: Secret %q has no key %q", errCredentialsUnavailable, name, key)
 			}
 		}
+		secrets[name] = secret
 		entries = append(entries, fmt.Sprintf("%s/%s/%s", name, secret.UID, secret.ResourceVersion))
 	}
-	return kea.ComputeHash([]byte(strings.Join(entries, "\n"))), nil
+
+	values := make(map[string]string, len(envVars))
+	for _, ev := range envVars {
+		if ev.ValueFrom == nil || ev.ValueFrom.SecretKeyRef == nil {
+			continue
+		}
+		sel := ev.ValueFrom.SecretKeyRef
+		// A missing optional Secret or key leaves the value empty.
+		var value []byte
+		if secret := secrets[sel.Name]; secret != nil {
+			value = secret.Data[sel.Key]
+		}
+		values["$"+ev.Name] = string(value)
+	}
+	return credentialSnapshot{revision: kea.ComputeHash([]byte(strings.Join(entries, "\n"))), values: values}, nil
 }
 
 // withCredentialsRevision returns pod annotations carrying the credentials
@@ -257,53 +289,9 @@ func withAppliedCredentials(obj client.Object, applied string) {
 	mergeOperatorAnnotations(obj, map[string]string{resources.AppliedCredentialsRevisionAnnotation: applied})
 }
 
-// resolveCredentialValues reads the value behind each credential env var,
-// keyed by the "$NAME" placeholder the renderers put in the configuration.
-// A missing optional reference resolves to "", as an unset env var did.
-func resolveCredentialValues(ctx context.Context, c client.Reader, namespace string, envVars []corev1.EnvVar) (map[string]string, error) {
-	values := make(map[string]string, len(envVars))
-	secrets := map[string]*corev1.Secret{}
-	for _, ev := range envVars {
-		if ev.ValueFrom == nil || ev.ValueFrom.SecretKeyRef == nil {
-			continue
-		}
-		sel := ev.ValueFrom.SecretKeyRef
-		optional := sel.Optional != nil && *sel.Optional
-		secret, seen := secrets[sel.Name]
-		if !seen {
-			secret = &corev1.Secret{}
-			if err := c.Get(ctx, types.NamespacedName{Name: sel.Name, Namespace: namespace}, secret); err != nil {
-				if !apierrors.IsNotFound(err) {
-					return nil, fmt.Errorf("reading credential Secret %q: %w", sel.Name, err)
-				}
-				secret = nil
-			}
-			secrets[sel.Name] = secret
-		}
-		var value []byte
-		if secret != nil {
-			value = secret.Data[sel.Key]
-		}
-		if value == nil && !optional {
-			return nil, fmt.Errorf("%w: Secret %q has no key %q", errCredentialsUnavailable, sel.Name, sel.Key)
-		}
-		values["$"+ev.Name] = string(value)
-	}
-	return values, nil
-}
-
-// credentialValuesIfAny resolves the credential values when the env vars
-// reference any; it returns nil when there are none, which means the
-// component keeps mounting its ConfigMap.
-func credentialValuesIfAny(ctx context.Context, c client.Reader, namespace string, envVars []corev1.EnvVar) (map[string]string, error) {
-	if len(envVars) == 0 {
-		return nil, nil
-	}
-	return resolveCredentialValues(ctx, c, namespace, envVars)
-}
-
-// configSecretName returns the configuration Secret name to mount, or "" to
-// mount the ConfigMap.
+// configSecretName returns the configuration Secret name the Control Agent
+// and DHCP-DDNS pods mount, or "" to mount the ConfigMap. The DHCP servers use
+// revision-specific names instead; see config_objects.go.
 func configSecretName(fromSecret bool, crName, component string) string {
 	if !fromSecret {
 		return ""
@@ -341,19 +329,20 @@ func markCredentialsUnavailable(conditions *[]keav1alpha1.ConditionStatus, phase
 	*phase = keav1alpha1.PhaseError
 }
 
-// credentialsGate resolves the credentials revision of a component. When a
-// referenced credential is missing it records that in the status, emits a
-// Warning event and returns done=true with a nil error, so the reconcile stops
-// before the workload is touched and does not spin; the Secret watch brings it
-// back once the Secret exists. Other errors return done=true with the error.
+// credentialsGate reads the credentials of a component (see readCredentials).
+// When a referenced credential is missing it records that in the status,
+// emits a Warning event and returns done=true with a nil error, so the
+// reconcile stops before the workload is touched and does not spin; the
+// Secret watch brings it back once the Secret exists. Other errors return
+// done=true with the error.
 func credentialsGate(ctx context.Context, c client.Client, rec record.EventRecorder, obj client.Object,
-	conditions *[]keav1alpha1.ConditionStatus, phase *string, envVars []corev1.EnvVar) (token string, done bool, err error) {
-	token, err = credentialsRevision(ctx, c, obj.GetNamespace(), envVars)
+	conditions *[]keav1alpha1.ConditionStatus, phase *string, envVars []corev1.EnvVar) (creds credentialSnapshot, done bool, err error) {
+	creds, err = readCredentials(ctx, c, obj.GetNamespace(), envVars)
 	if err == nil {
-		return token, false, nil
+		return creds, false, nil
 	}
 	if !errors.Is(err, errCredentialsUnavailable) {
-		return "", true, err
+		return credentialSnapshot{}, true, err
 	}
 	markCredentialsUnavailable(conditions, phase, err)
 	// Only on servers that report ConfigurationApplied, so that a stale
@@ -362,10 +351,10 @@ func credentialsGate(ctx context.Context, c client.Client, rec record.EventRecor
 		markNotApplied(conditions, obj.GetGeneration(), reasonCredentialsUnavailable, "A referenced credential is unavailable")
 	}
 	if statusErr := c.Status().Update(ctx, obj); statusErr != nil {
-		return "", true, fmt.Errorf("updating status: %w", statusErr)
+		return credentialSnapshot{}, true, fmt.Errorf("updating status: %w", statusErr)
 	}
 	rec.Event(obj, corev1.EventTypeWarning, reasonCredentialsUnavailable, err.Error())
-	return "", true, nil
+	return credentialSnapshot{}, true, nil
 }
 
 // dbSecretNames returns the credential Secret names of the given databases.

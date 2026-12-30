@@ -61,9 +61,11 @@ func TestDhcp4HAConfigSecrets(t *testing.T) {
 	ctx := context.Background()
 	hash, _ := statefulSetHash(t, c)
 	rev := resources.ShortRevision(hash)
+	template, _, _ := workloadState(t, c, true)
+	cred := resources.ShortRevision(template[resources.CredentialsRevisionAnnotation])
 	for i := 0; i < 2; i++ {
 		secret := &corev1.Secret{}
-		if err := c.Get(ctx, types.NamespacedName{Name: resources.HAConfigSecretRevisionName(testDhcp4CR, testComponent4, i, rev), Namespace: testNamespaceDefault}, secret); err != nil {
+		if err := c.Get(ctx, types.NamespacedName{Name: resources.HAConfigSecretRevisionName(testDhcp4CR, testComponent4, i, rev, cred), Namespace: testNamespaceDefault}, secret); err != nil {
 			t.Fatalf("ordinal %d configuration Secret: %v", i, err)
 		}
 		cfg := secret.Data[resources.ConfigFileName(testComponent4)]
@@ -87,7 +89,7 @@ func TestDhcp4HAConfigSecrets(t *testing.T) {
 	}
 	secretVolumes := 0
 	for _, v := range sts.Spec.Template.Spec.Volumes {
-		if v.Secret != nil && strings.HasSuffix(v.Secret.SecretName, "-"+rev) && strings.HasPrefix(v.Secret.SecretName, resources.ConfigSecretName(testDhcp4CR, testComponent4)+"-") {
+		if v.Secret != nil && strings.HasSuffix(v.Secret.SecretName, "-"+rev+"-"+cred) && strings.HasPrefix(v.Secret.SecretName, resources.ConfigSecretName(testDhcp4CR, testComponent4)+"-") {
 			secretVolumes++
 		}
 	}
@@ -113,7 +115,7 @@ func TestCredentialValuesStayOutOfStatusAndEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := &corev1.Secret{}
-	if err := c.Get(ctx, types.NamespacedName{Name: resources.ConfigSecretName(testDhcp4CR, testComponent4), Namespace: testNamespaceDefault}, secret); err != nil {
+	if err := c.Get(ctx, types.NamespacedName{Name: mountedConfigSecret(t, c, testDhcp4CR, testComponent4), Namespace: testNamespaceDefault}, secret); err != nil {
 		t.Fatal(err)
 	}
 	if got := leasePassword(t, secret.Data[resources.ConfigFileName(testComponent4)]); got != punctuationPassword {

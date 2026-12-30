@@ -28,6 +28,8 @@ package health
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -124,34 +126,85 @@ const (
 	ReasonSocketsNotReady     = "DHCPSocketsNotReady"
 	ReasonDatabaseUnavailable = "DatabaseUnavailable"
 	ReasonServiceDisabled     = "ServiceDisabled"
+	ReasonHAJoining           = "HAJoining"
+	ReasonHAStateUnknown      = "HAStateUnknown"
 )
+
+// haJoiningStates are the HA states of a server that has started and does
+// not answer DHCP clients yet: it waits to learn its partner's state
+// (waiting), fetches the partner's leases (syncing), or has them and waits
+// for the partner to notice (ready). Kea leaves each of them by itself, also
+// when the partner never answers: after max-response-delay it serves alone,
+// in partner-down.
+var haJoiningStates = []string{"waiting", "syncing", haStateReady}
+
+// haStateReady is the HA state of a server that has its partner's leases
+// and does not serve yet; socketsReady is what status-get reports for open
+// DHCP sockets.
+const (
+	haStateReady = "ready"
+	socketsReady = "ready"
+)
+
+// HAJoining reports whether state is an HA state of a server that has
+// started and does not hold its partner's leases or serve clients yet.
+func HAJoining(state string) bool {
+	return slices.Contains(haJoiningStates, state)
+}
+
+// HAStatePartnerDown is the HA state of a server that serves all clients
+// because it takes its partner for dead.
+const HAStatePartnerDown = "partner-down"
+
+func haJoiningMessage(state string) string {
+	return "the server is joining its HA partner (HA state " + state + ") and does not serve clients yet"
+}
+
+const haStateUnknownMessage = "status-get does not report the local HA state"
 
 // ReadinessCommand is the readiness probe. For DHCPv4 and DHCPv6 the daemon
 // must answer status-get, have its DHCP sockets open, and not have its
 // service disabled by a lost database connection or by a dhcp-disable
-// command. Service disabled by HA (a standby, a server synchronizing with
-// its partner) does not fail it: a healthy standby is ready, and readiness
-// never waits for the peer. DHCP-DDNS only has to answer.
+// command. DHCP-DDNS only has to answer.
+//
+// With ha set (a server with an HA relationship) the server must also have
+// finished joining its partner: it is not ready in the states of
+// haJoiningStates. A pod that has just started is in them until it has
+// fetched its partner's leases, so a rolling update, which replaces the next
+// pod once this one is ready, does not take away the only copy of the
+// leases; when the synchronization keeps failing, the pod stays unready and
+// the rollout stops there. Readiness still never depends on the partner
+// being up: a standby is ready, a server whose partner is gone stays ready
+// (it serves, in load-balancing, communication-recovery or partner-down),
+// and one that starts alone becomes ready when Kea moves it to partner-down.
 //
 // The script matches Kea's own formatting of the response (checked against
-// the shipped images by TestProbesAgainstKea) and uses only shell builtins
-// besides wget. It prints the reason, which the kubelet records in the
-// probe failure event.
-func ReadinessCommand(component string) []string {
+// the shipped images by TestProbesAgainstKea and TestHAReadinessAgainstKea)
+// and uses only shell builtins besides wget. It prints the reason, which the
+// kubelet records in the probe failure event.
+func ReadinessCommand(component string, ha bool) []string {
 	port := Port(component)
 	if !ChecksDHCPService(component) {
 		return LivenessCommand(port)
 	}
 	q := func(s string) string { return "'" + s + "'" }
-	script := strings.Join([]string{
+	lines := []string{
 		"s=$(" + strings.Join(quoteAll(wgetArgs(port, "-", RequestTimeoutSeconds)), " ") + " 2>&1) || " +
 			"{ echo " + q(ReasonNotResponding+": no answer to status-get on "+url(port)+": ") + `"$s"; exit 1; }`,
 		`case "$s" in *` + q(`"result": 0`) + `*) ;; *) echo ` + q(ReasonStatusGetFailed+": ") + `"$s"; exit 1;; esac`,
 		`case "$s" in *` + q(`"status": "ready"`) + `*) ;; *) echo ` + q(ReasonSocketsNotReady+": the DHCP sockets are not open") + `; exit 1;; esac`,
 		`case "$s" in *` + q(`"disabled-by-db-connection": [  ]`) + `*) ;; *) echo ` + q(ReasonDatabaseUnavailable+": DHCP service is disabled until the database connection is restored") + `; exit 1;; esac`,
 		`case "$s" in *` + q(`"disabled-by-user": false`) + `*) ;; *) echo ` + q(ReasonServiceDisabled+": DHCP service was disabled by a dhcp-disable command") + `; exit 1;; esac`,
-	}, "\n")
-	return []string{"sh", "-c", script}
+	}
+	if ha {
+		// The local server's state is the only "state" key of the response
+		// (the partner's is "last-state").
+		lines = append(lines, `case "$s" in *`+q(`"state": "`)+`*) ;; *) echo `+q(ReasonHAStateUnknown+": "+haStateUnknownMessage)+`; exit 1;; esac`)
+		for _, state := range haJoiningStates {
+			lines = append(lines, `case "$s" in *`+q(`"state": "`+state+`"`)+`*) echo `+q(ReasonHAJoining+": "+haJoiningMessage(state))+`; exit 1;; esac`)
+		}
+	}
+	return []string{"sh", "-c", strings.Join(lines, "\n")}
 }
 
 func quoteAll(args []string) []string {
@@ -160,6 +213,63 @@ func quoteAll(args []string) []string {
 		out[i] = "'" + a + "'"
 	}
 	return out
+}
+
+// leasePage is how many leases LeaseCountCommand asks Kea for at a time, and
+// leasePages how many pages it reads at most. Kea builds each answer in
+// memory on its main thread, so the page bounds what one request costs it,
+// like sync-page-limit bounds the pages HA partners fetch from each other.
+const (
+	leasePage  = 2000
+	leasePages = 500
+)
+
+// LeaseCountCommand prints how many DHCPv4 leases the server holds in its
+// lease database: the leases themselves, counted through lease4-get-page of
+// the lease commands hook, which every HA server loads. Kea's statistics do
+// not serve: a server that fetched its partner's leases reports none of them
+// in assigned-addresses (seen on Kea 3.0.2, where a peer holding 25 fetched
+// leases reported 0).
+//
+// The leases never leave the pod; the script prints the number, or says on
+// standard error why it could not count and exits 1. A page is continued from the
+// last address in it, read as the last IPv4 "ip-address" of the answer: a
+// lease whose user context has an "ip-address" of its own would mislead
+// that, so the script stops with an error when the next page would not
+// start further on.
+func LeaseCountCommand() []string {
+	q := func(s string) string { return "'" + s + "'" }
+	request := `{"command":"lease4-get-page","arguments":{"from":"'"$from"'","limit":` + fmt.Sprint(leasePage) + `}}`
+	lines := []string{
+		"from=start; n=0; i=0",
+		"while [ $i -lt " + fmt.Sprint(leasePages) + " ]; do",
+		"i=$((i+1))",
+		"r=$(" + wget + " -q -O - -T " + fmt.Sprint(RequestTimeoutSeconds) + " --header " + q("Content-Type: application/json") +
+			" --post-data " + q(request) + " " + url(PortDhcp4) + ") || { echo " + q("no answer to lease4-get-page") + " >&2; exit 1; }",
+		`case "$r" in *` + q(`"result": 0`) + `*|*` + q(`"result": 3`) + `*) ;; *) echo "lease4-get-page failed: $r" | head -c 200 >&2; exit 1;; esac`,
+		`c=${r#*` + q(`"count": `) + `}; c=${c%%[!0-9]*}; [ -n "$c" ] || c=0`,
+		"n=$((n+c))",
+		`[ "$c" -lt ` + fmt.Sprint(leasePage) + ` ] && { echo "$n"; exit 0; }`,
+		`next=$(echo "$r" | grep -oE ` + q(`"ip-address": "[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"`) + ` | tail -n 1); next=${next#*: \"}; next=${next%\"}`,
+		`[ -n "$next" ] && [ "$next" != "$from" ] || { echo "cannot read the page of leases after $from" >&2; exit 1; }`,
+		"from=$next",
+		"done",
+		"echo " + q("more than "+fmt.Sprint(leasePage*leasePages)+" leases") + " >&2; exit 1",
+	}
+	return []string{"sh", "-c", strings.Join(lines, "\n")}
+}
+
+// ParseLeaseCount reads the number LeaseCountCommand printed.
+func ParseLeaseCount(out []byte) (int, error) {
+	s := strings.TrimSpace(string(out))
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		if len(s) > 200 {
+			s = s[:200]
+		}
+		return 0, fmt.Errorf("lease count: %q", s)
+	}
+	return n, nil
 }
 
 // Status is the part of a status-get response the operator uses.
@@ -226,15 +336,16 @@ type Assessment struct {
 	Message string
 }
 
-// Assess applies the readiness probe's rules to a parsed response.
-func Assess(s *Status, checkDHCP bool) Assessment {
+// Assess applies the readiness probe's rules to a parsed response; ha as for
+// ReadinessCommand.
+func Assess(s *Status, checkDHCP, ha bool) Assessment {
 	if s.Result != 0 {
 		return Assessment{Reason: ReasonStatusGetFailed, Message: fmt.Sprintf("status-get returned result %d: %s", s.Result, s.Text)}
 	}
 	if !checkDHCP {
 		return Assessment{Ready: true}
 	}
-	if sk := s.Args.Sockets; sk == nil || sk.Status != "ready" {
+	if sk := s.Args.Sockets; sk == nil || sk.Status != socketsReady {
 		msg := "the DHCP sockets are not open"
 		if sk != nil {
 			msg = fmt.Sprintf("the DHCP sockets are %s", sk.Status)
@@ -251,6 +362,20 @@ func Assess(s *Status, checkDHCP bool) Assessment {
 		}
 		if st.DisabledByUser {
 			return Assessment{Reason: ReasonServiceDisabled, Message: "DHCP service was disabled by a dhcp-disable command"}
+		}
+	}
+	if ha {
+		if len(s.Args.HA) == 0 {
+			return Assessment{Reason: ReasonHAStateUnknown, Message: haStateUnknownMessage}
+		}
+		for _, rel := range s.Args.HA {
+			state := rel.Servers.Local.State
+			if state == "" {
+				return Assessment{Reason: ReasonHAStateUnknown, Message: haStateUnknownMessage}
+			}
+			if HAJoining(state) {
+				return Assessment{Reason: ReasonHAJoining, Message: haJoiningMessage(state)}
+			}
 		}
 	}
 	return Assessment{Ready: true}

@@ -39,6 +39,7 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 
 	keav1alpha1 "github.com/openshift/ocp-kea-dhcp/api/v1alpha1"
+	"github.com/openshift/ocp-kea-dhcp/internal/harollout"
 	"github.com/openshift/ocp-kea-dhcp/internal/kea"
 	"github.com/openshift/ocp-kea-dhcp/internal/resources"
 )
@@ -52,8 +53,11 @@ type KeaDhcp4ServerReconciler struct {
 	Scheme      *runtime.Scheme
 	Recorder    record.EventRecorder
 	IsOpenShift bool
-	// Exec runs status-get in the Kea pods for their status; nil skips it.
+	// Exec runs status-get in the Kea pods for their status; nil skips it,
+	// and with it the stepping of HA rolling updates, which rests on it.
 	Exec PodExecutor
+	// waits tracks rollouts that wait; see reportHARollout.
+	waits rolloutWaits
 }
 
 // +kubebuilder:rbac:groups=kea.openshift.io,resources=keadhcp4servers,verbs=get;list;watch;create;update;patch;delete
@@ -114,14 +118,12 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	renderer := kea.NewDhcp4ConfigRenderer(&server.Spec)
 	secretEnvVars := dhcp4CredentialEnv(server, renderer)
 
-	// Resolve the referenced credential Secrets. Their revision goes on the
-	// pod template, so rotating one rolls the pods.
-	credRevision, done, err := credentialsGate(ctx, r.Client, r.Recorder, server, &server.Status.Conditions, &server.Status.Phase, secretEnvVars)
+	// Read the referenced credential Secrets: their values, and the revision
+	// of the same read. The revision goes on the pod template and into the
+	// name of the configuration Secret, so rotating a credential rolls the
+	// pods onto a new Secret.
+	creds, done, err := credentialsGate(ctx, r.Client, r.Recorder, server, &server.Status.Conditions, &server.Status.Phase, secretEnvVars)
 	if done {
-		return ctrl.Result{}, err
-	}
-	credValues, err := credentialValuesIfAny(ctx, r.Client, server.Namespace, secretEnvVars)
-	if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -144,9 +146,10 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return r.blockDhcp4ModeChange(ctx, server, reason, conflict)
 	}
 
-	// Write the configuration. A failed write stops the reconcile before the
-	// workload template can point at the new revision.
-	configHash, err := r.writeDhcp4Configs(ctx, server, component, labels, plan, configJSON, credValues)
+	// Write the configuration under the names of its revision. No object a
+	// running pod reads is modified, and a failed write stops the reconcile
+	// before the workload template can point at the new revision.
+	configHash, err := r.writeDhcp4Configs(ctx, server, component, labels, plan, configJSON, creds)
 	if err != nil {
 		return r.failDhcp4Apply(ctx, server, err)
 	}
@@ -185,15 +188,22 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if existing != nil && !durable {
 		hashes.preProbe = dhcp4PreProbeHash(renderer, server, *replicas, haEnabled)
 	}
-	rollout := decideCredentialRollout(existing, credRevision, hashes, durable,
+	rollout := decideCredentialRollout(existing, creds.revision, hashes, durable,
 		server.Annotations[resources.ApproveCredentialRolloutAnnotation])
-	reportCredentialRollout(&server.Status.Conditions, rollout)
+	pp.templateHold = decideTemplateHold(existing, server, server.Status.ObservedGeneration, durable, hashes, rollout.stamp)
+	rollout = settleCredentialHold(rollout, pp.templateHold, existing, dhcp4ConfigSecrets(server, component, configHash, rollout.applied, *replicas, haEnabled))
 	pp.podAnnotations = withCredentialsRevision(pp.podAnnotations, rollout.stamp)
 	pp.appliedCredentials = rollout.applied
-	pp.configFromSecret = credValues != nil
-	pp.templateHold = decideTemplateHold(existing, server, server.Status.ObservedGeneration, durable, hashes, rollout.stamp)
+	pp.keptRevisions = keptConfigRevisions(configHash, rollout, creds, pp.templateHold)
 	pp.existing = existing
-	reportRestartPending(&server.Status.Conditions, pp.templateHold)
+	if plan != nil {
+		pp.haConfigs = plan.configs
+	}
+	missing, err := missingHeldConfig(ctx, r.reader(), existing, server.Name, component, rollout, pp.templateHold)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	reportHolds(&server.Status.Conditions, r.Recorder, server, rollout, pp.templateHold, missing)
 
 	// Resolve Stork agent sidecar params (if enabled).
 	storkAgent, err := r.resolveDhcp4StorkAgent(ctx, server)
@@ -202,10 +212,13 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 6. Reconcile workload (StatefulSet for HA, Deployment otherwise).
-	readyReplicas, err := r.reconcileDhcp4Workload(ctx, server, component, pp, replicas, configHash, storkAgent, haEnabled)
+	readyReplicas, rollout4, err := r.reconcileDhcp4Workload(ctx, server, component, pp, replicas, configHash, storkAgent, haEnabled, durable)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	waiting := rollout4.stepped && rollout4.plan.Phase == harollout.Waiting
+	stepRecheck := reportHARollout(&server.Status.Conditions, r.Recorder, server, rollout4,
+		r.waits.overdue(client.ObjectKeyFromObject(server), waiting))
 
 	// 7. Reconcile Service if control socket is HTTP.
 	if err := r.reconcileDhcp4ControlService(ctx, server, component); err != nil {
@@ -226,6 +239,9 @@ func (r *KeaDhcp4ServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	r.Recorder.Event(server, corev1.EventTypeNormal, "Reconciled", "Successfully reconciled KeaDhcp4Server")
 
+	if stepRecheck > 0 && (recheck == 0 || stepRecheck < recheck) {
+		recheck = stepRecheck
+	}
 	return ctrl.Result{RequeueAfter: recheck}, nil
 }
 
@@ -249,9 +265,11 @@ type dhcp4PodParams struct {
 	// a persistent volume; see planLeaseStorage.
 	leaseClaimName string
 	leaseClaim     *resources.LeaseClaimParams
-	// configFromSecret mounts the operator-owned configuration Secret, which
-	// holds the rendered credentials, instead of the ConfigMap.
-	configFromSecret bool
+	// haConfigs are the configurations rendered for the HA ordinals.
+	haConfigs [][]byte
+	// keptRevisions are the configuration and credentials revisions whose
+	// objects stay staged; see collectStaleConfigs.
+	keptRevisions keptRevisions
 }
 
 // resolveDhcp4PodParams extracts common pod parameters from the CR spec.
@@ -309,7 +327,8 @@ func (r *KeaDhcp4ServerReconciler) resolveDhcp4StorkAgent(ctx context.Context, s
 }
 
 // reconcileDhcp4Workload reconciles the StatefulSet (HA) or Deployment (standard)
-// workload and returns the number of ready replicas.
+// workload and returns the number of ready replicas and, for an HA pair
+// whose rolling updates the operator steps, where its rollout stands.
 func (r *KeaDhcp4ServerReconciler) reconcileDhcp4Workload(
 	ctx context.Context,
 	server *keav1alpha1.KeaDhcp4Server,
@@ -319,11 +338,13 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4Workload(
 	configHash string,
 	storkAgent *resources.StorkSidecarParams,
 	haEnabled bool,
-) (int32, error) {
+	durable bool,
+) (int32, haRollout, error) {
 	if haEnabled {
-		return r.reconcileDhcp4HAWorkload(ctx, server, component, pp, replicas, configHash, storkAgent)
+		return r.reconcileDhcp4HAWorkload(ctx, server, component, pp, replicas, configHash, storkAgent, durable)
 	}
-	return r.reconcileDhcp4Deployment(ctx, server, component, pp, replicas, configHash, storkAgent)
+	ready, err := r.reconcileDhcp4Deployment(ctx, server, component, pp, replicas, configHash, storkAgent)
+	return ready, haRollout{}, err
 }
 
 // reconcileDhcp4HAWorkload reconciles the headless Service, per-pod Services and
@@ -336,8 +357,10 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 	replicas *int32,
 	configHash string,
 	storkAgent *resources.StorkSidecarParams,
-) (int32, error) {
+	durable bool,
+) (int32, haRollout, error) {
 	var readyReplicas int32
+	var rollout haRollout
 
 	// HA mode: create headless Service + StatefulSet.
 	haPort, _ := kea.HAListenerPort(server.Spec.HighAvailability, server.Spec.ControlSocket)
@@ -351,22 +374,17 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 		Protocol:  corev1.ProtocolTCP,
 	})
 	if err := reconcileResource(ctx, r.Client, r.Scheme, server, hlSvc); err != nil {
-		return readyReplicas, fmt.Errorf("reconciling headless Service: %w", err)
+		return readyReplicas, rollout, fmt.Errorf("reconciling headless Service: %w", err)
 	}
 
 	// Per-ordinal configuration objects of this revision (see applyHAConfigs).
+	// The Secrets are those of the credentials revision the pods run.
 	rev := resources.ShortRevision(configHash)
 	cmNames := make(map[int]string, int(*replicas))
-	var secretNames map[int]string
-	if pp.configFromSecret {
-		secretNames = make(map[int]string, int(*replicas))
-	}
 	for i := int32(0); i < *replicas; i++ {
 		cmNames[int(i)] = resources.HAConfigMapRevisionName(server.Name, component, int(i), rev)
-		if secretNames != nil {
-			secretNames[int(i)] = resources.HAConfigSecretRevisionName(server.Name, component, int(i), rev)
-		}
 	}
+	secretNames := haConfigSecrets(server.Name, component, configHash, pp.appliedCredentials, *replicas)
 
 	// Create per-pod Services with stable ClusterIPs for HA peer communication.
 	// The headless Service resolves to ephemeral pod IPs, but per-pod Services
@@ -381,7 +399,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 	for i := int32(0); i < *replicas; i++ {
 		perPodSvc := resources.BuildPerPodService(svcParams, int(i))
 		if err := reconcileResource(ctx, r.Client, r.Scheme, server, perPodSvc); err != nil {
-			return readyReplicas, fmt.Errorf("reconciling per-pod Service for ordinal %d: %w", i, err)
+			return readyReplicas, rollout, fmt.Errorf("reconciling per-pod Service for ordinal %d: %w", i, err)
 		}
 	}
 
@@ -396,7 +414,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 		}
 		headlessHostname := u.Hostname()
 		if err := resources.ValidateHostname(headlessHostname); err != nil {
-			return readyReplicas, fmt.Errorf("HA peer %d URL: %w", i, err)
+			return readyReplicas, rollout, fmt.Errorf("HA peer %d URL: %w", i, err)
 		}
 		perPodSvcName := resources.PerPodServiceName(server.Name, component, i)
 		perPodSvcHostname := fmt.Sprintf("%s.%s.svc.cluster.local", perPodSvcName, server.Namespace)
@@ -438,6 +456,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 		StorkAgent:         storkAgent,
 		ConfigSecretNames:  secretNames,
 		LeaseClaim:         pp.leaseClaim,
+		HAPeerSettings:     haPeerSettings(server.Spec.HighAvailability),
 	}
 	sts := resources.BuildStatefulSet(sp)
 	withAppliedCredentials(sts, pp.appliedCredentials)
@@ -445,10 +464,17 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 	if pp.templateHold.keep == nil {
 		recordConfigRevision(sts, pp.existing, rev)
 	}
-	if err := reconcileResource(ctx, r.Client, r.Scheme, server, sts); err != nil {
-		return readyReplicas, fmt.Errorf("reconciling StatefulSet: %w", err)
+	// Last, on the pod template as it will be stored: how far a rolling
+	// update of it may go.
+	rollout, err := planHARollout(ctx, instanceCollector{reader: r.reader(), exec: r.Exec, now: time.Now}, server,
+		server.Spec.HighAvailability, component, sts, pp.existing, durable, pp.haConfigs)
+	if err != nil {
+		return readyReplicas, rollout, fmt.Errorf("planning the rolling update: %w", err)
 	}
-	r.collectStaleHAConfigs(ctx, server, component, sts)
+	if err := reconcileResource(ctx, r.Client, r.Scheme, server, sts); err != nil {
+		return readyReplicas, rollout, fmt.Errorf("reconciling StatefulSet: %w", err)
+	}
+	collectStaleConfigs(ctx, r.Client, r.reader(), server, component, sts, pp.keptRevisions)
 
 	// Get ready replicas from StatefulSet.
 	currentSTS := &appsv1.StatefulSet{}
@@ -459,7 +485,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4HAWorkload(
 	if err := r.Get(ctx, stsKey, currentSTS); err == nil {
 		readyReplicas = currentSTS.Status.ReadyReplicas
 	}
-	return readyReplicas, nil
+	return readyReplicas, rollout, nil
 }
 
 // reconcileDhcp4Deployment reconciles the standard (non-HA) Deployment workload,
@@ -482,7 +508,7 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4Deployment(
 		Component:          component,
 		Command:            resources.DefaultCommandForComponent(component),
 		ConfigFileName:     resources.ConfigFileName(component),
-		ConfigMapName:      resources.ConfigMapName(server.Name, component),
+		ConfigMapName:      resources.ConfigMapRevisionName(server.Name, component, resources.ShortRevision(configHash)),
 		Image:              pp.image,
 		ImagePullPolicy:    server.Spec.Container.ImagePullPolicy,
 		Replicas:           replicas,
@@ -499,15 +525,19 @@ func (r *KeaDhcp4ServerReconciler) reconcileDhcp4Deployment(
 		NADInterface:       nadInterface(server),
 		NADSubnet:          nadSubnet(server),
 		StorkAgent:         storkAgent,
-		ConfigSecretName:   configSecretName(pp.configFromSecret, server.Name, component),
+		ConfigSecretName:   standaloneConfigSecret(server.Name, component, configHash, pp.appliedCredentials),
 		LeaseClaimName:     pp.leaseClaimName,
 	}
 	deploy := resources.BuildDeployment(dp)
 	withAppliedCredentials(deploy, pp.appliedCredentials)
 	applyTemplateHold(deploy, pp.templateHold)
+	if pp.templateHold.keep == nil {
+		recordConfigRevision(deploy, pp.existing, resources.ShortRevision(configHash))
+	}
 	if err := reconcileResource(ctx, r.Client, r.Scheme, server, deploy); err != nil {
 		return readyReplicas, fmt.Errorf("reconciling Deployment: %w", err)
 	}
+	collectStaleConfigs(ctx, r.Client, r.reader(), server, component, deploy, pp.keptRevisions)
 
 	currentDeploy := &appsv1.Deployment{}
 	deployKey := types.NamespacedName{
@@ -589,7 +619,7 @@ func (r *KeaDhcp4ServerReconciler) updateDhcp4Status(ctx context.Context, server
 	readyReplicas int32, replicas *int32, haEnabled bool, held heldChanges) (time.Duration, error) {
 	server.Status.ReadyReplicas = readyReplicas
 	server.Status.ConfigHash = configHash
-	server.Status.ConfigMapRef = resources.ConfigMapName(server.Name, component)
+	server.Status.ConfigMapRef = dhcp4ConfigMapRef(server.Name, component, configHash, haEnabled)
 	server.Status.ObservedGeneration = server.Generation
 	clearDegraded(&server.Status.Conditions)
 
@@ -627,42 +657,52 @@ func renderDhcp4(renderer *kea.Dhcp4ConfigRenderer, server *keav1alpha1.KeaDhcp4
 	return nil, configJSON, storage, err
 }
 
-// writeDhcp4Configs writes the rendered configuration and returns its hash.
-// The ConfigMaps keep the placeholder configuration (and the hash is taken
-// from it, so a credential rotation is governed by the credentials revision,
-// not by a configuration change). When credentials are referenced, the same
-// configuration with the credentials rendered in also goes into an
-// operator-owned Secret per ConfigMap, which the pods mount.
+// writeDhcp4Configs writes the rendered configuration under the names of its
+// revision and returns its hash. The ConfigMaps keep the placeholder
+// configuration (and the hash is taken from it, so a credential rotation is
+// governed by the credentials revision, not by a configuration change). When
+// credentials are referenced, the same configuration with the credentials
+// rendered in also goes into an operator-owned Secret per ConfigMap, which the
+// pods mount; its name carries the revision of the credentials in creds.
 func (r *KeaDhcp4ServerReconciler) writeDhcp4Configs(ctx context.Context, server *keav1alpha1.KeaDhcp4Server,
-	component string, labels map[string]string, plan *haConfigPlan, configJSON []byte, credValues map[string]string) (string, error) {
-	fileName := resources.ConfigFileName(component)
-	if plan != nil {
-		if err := r.applyHAConfigs(ctx, server, component, labels, plan); err != nil {
-			return "", err
-		}
-		if credValues != nil {
-			rev := resources.ShortRevision(plan.hash)
-			for i, cfg := range plan.configs {
-				if err := writeConfigSecret(ctx, r.Client, r.Scheme, server,
-					resources.HAConfigSecretRevisionName(server.Name, component, i, rev), fileName, cfg, credValues,
-					withConfigRevision(labels, rev)); err != nil {
-					return "", err
-				}
+	component string, labels map[string]string, plan *haConfigPlan, configJSON []byte, creds credentialSnapshot) (string, error) {
+	if plan == nil {
+		return writeStandaloneConfig(ctx, r.Client, r.Scheme, server, component, labels, configJSON, creds)
+	}
+	if err := r.applyHAConfigs(ctx, server, component, labels, plan); err != nil {
+		return "", err
+	}
+	if creds.values != nil {
+		rev, cred := resources.ShortRevision(plan.hash), resources.ShortRevision(creds.revision)
+		staged := withCredentialsLabel(withConfigRevision(labels, rev), cred)
+		for i, cfg := range plan.configs {
+			if err := writeConfigSecret(ctx, r.Client, r.Scheme, server,
+				resources.HAConfigSecretRevisionName(server.Name, component, i, rev, cred),
+				resources.ConfigFileName(component), cfg, creds.values, staged); err != nil {
+				return "", err
 			}
 		}
-		return plan.hash, nil
 	}
-	cm := resources.BuildConfigMap(server.Namespace, server.Name, component, configJSON, labels)
-	if err := reconcileResource(ctx, r.Client, r.Scheme, server, cm); err != nil {
-		return "", fmt.Errorf("writing ConfigMap: %w", err)
+	return plan.hash, nil
+}
+
+// dhcp4ConfigSecrets returns the configuration Secrets the pod template of
+// this server names for a configuration hash and a credentials revision.
+func dhcp4ConfigSecrets(server *keav1alpha1.KeaDhcp4Server, component, configHash, credentials string, replicas int32, haEnabled bool) []string {
+	if haEnabled {
+		return secretNames("", haConfigSecrets(server.Name, component, configHash, credentials, replicas))
 	}
-	if credValues != nil {
-		if err := writeConfigSecret(ctx, r.Client, r.Scheme, server,
-			resources.ConfigSecretName(server.Name, component), fileName, configJSON, credValues, labels); err != nil {
-			return "", err
-		}
+	return secretNames(standaloneConfigSecret(server.Name, component, configHash, credentials), nil)
+}
+
+// dhcp4ConfigMapRef returns the ConfigMap that holds the configuration
+// rendered from the current spec. An HA server has one per ordinal and
+// reports the name they share up to the ordinal, as before.
+func dhcp4ConfigMapRef(crName, component, configHash string, haEnabled bool) string {
+	if haEnabled {
+		return resources.ConfigMapName(crName, component)
 	}
-	return kea.ComputeHash(configJSON), nil
+	return resources.ConfigMapRevisionName(crName, component, resources.ShortRevision(configHash))
 }
 
 // applyHAConfigs writes the per-ordinal ConfigMaps of a rendered plan under

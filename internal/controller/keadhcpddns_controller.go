@@ -93,14 +93,11 @@ func (r *KeaDhcpDdnsReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// Resolve the referenced credential Secrets. Their revision goes on the
 	// pod template, so rotating one rolls the pods.
-	credRevision, done, err := credentialsGate(ctx, r.Client, r.Recorder, ddns, &ddns.Status.Conditions, &ddns.Status.Phase, secretEnvVars)
+	creds, done, err := credentialsGate(ctx, r.Client, r.Recorder, ddns, &ddns.Status.Conditions, &ddns.Status.Phase, secretEnvVars)
 	if done {
 		return ctrl.Result{}, err
 	}
-	credValues, err := credentialValuesIfAny(ctx, r.Client, ddns.Namespace, secretEnvVars)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
+	credRevision, credValues := creds.revision, creds.values
 
 	configJSON, err := renderer.RenderJSON()
 	if err != nil {

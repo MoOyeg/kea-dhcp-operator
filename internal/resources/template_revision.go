@@ -43,6 +43,14 @@ package resources
 //     and readiness probes against a loopback probe control socket, which
 //     the rendered configuration gains (see internal/health), and report
 //     the end of Kea's log as their termination message when Kea fails.
+//     Standalone DHCP pods mount revision-specific configuration objects, as
+//     HA pods do since 4, and the name of every DHCP configuration Secret
+//     carries the credentials revision rendered into it, so a pod never
+//     reads anything but what its template names.
+//     The readiness probe of a server with an HA relationship also waits
+//     until the server has joined its partner (health.ReadinessCommand).
+//     DHCPv4 HA pods record their peer settings in an annotation, which the
+//     operator compares when it steps a rolling update (internal/harollout).
 const TemplateRevision = "6"
 
 // LegacyTemplateRevision is the revision of workloads created before the

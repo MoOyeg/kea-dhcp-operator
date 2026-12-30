@@ -49,14 +49,16 @@ const (
 
 // withKeaProbes adds the startup, liveness and readiness probes to the Kea
 // container of a component that has a probe control socket (all but the
-// deprecated Control Agent).
+// deprecated Control Agent). ha is set for a server with an HA relationship,
+// whose readiness also waits until it has joined its partner; see
+// health.ReadinessCommand.
 //
 // It also makes the end of Kea's log the container's termination message
 // when Kea exits with an error. Kea logs to standard output by default and
 // names the reason it rejected a configuration in its last lines; the
 // operator quotes it in the ConfigurationApplied condition without needing
 // to read pod logs.
-func withKeaProbes(c *corev1.Container, component string) {
+func withKeaProbes(c *corev1.Container, component string, ha bool) {
 	port := health.Port(component)
 	if port == 0 {
 		return
@@ -73,5 +75,5 @@ func withKeaProbes(c *corev1.Container, component string) {
 	}
 	c.StartupProbe = exec(health.LivenessCommand(port), livenessTimeoutSeconds, startupPeriodSeconds, startupFailureThreshold)
 	c.LivenessProbe = exec(health.LivenessCommand(port), livenessTimeoutSeconds, livenessPeriodSeconds, livenessFailureThreshold)
-	c.ReadinessProbe = exec(health.ReadinessCommand(component), readinessTimeoutSeconds, readinessPeriodSeconds, readinessFailureThreshold)
+	c.ReadinessProbe = exec(health.ReadinessCommand(component, ha), readinessTimeoutSeconds, readinessPeriodSeconds, readinessFailureThreshold)
 }

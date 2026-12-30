@@ -117,6 +117,17 @@ type restPodExecutor struct {
 }
 
 func (e *restPodExecutor) Exec(ctx context.Context, namespace, pod, container string, command []string) ([]byte, error) {
+	return e.ExecUpTo(ctx, namespace, pod, container, command, maxExecOutput)
+}
+
+// largeOutputExecutor is a PodExecutor that can return more than
+// maxExecOutput of a command's standard output.
+type largeOutputExecutor interface {
+	ExecUpTo(ctx context.Context, namespace, pod, container string, command []string, max int) ([]byte, error)
+}
+
+// ExecUpTo is Exec keeping up to max bytes of standard output.
+func (e *restPodExecutor) ExecUpTo(ctx context.Context, namespace, pod, container string, command []string, max int) ([]byte, error) {
 	req := e.client.Post().Resource("pods").Namespace(namespace).Name(pod).SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{Container: container, Command: command, Stdout: true, Stderr: true},
 			scheme.ParameterCodec)
@@ -134,7 +145,7 @@ func (e *restPodExecutor) Exec(ctx context.Context, namespace, pod, container st
 	if err != nil {
 		return nil, err
 	}
-	stdout, stderr := &cappedBuffer{max: maxExecOutput}, &cappedBuffer{max: maxMessage}
+	stdout, stderr := &cappedBuffer{max: max}, &cappedBuffer{max: maxMessage}
 	if err := exec.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: stdout, Stderr: stderr}); err != nil {
 		if s := strings.TrimSpace(stderr.String()); s != "" {
 			return nil, fmt.Errorf("%w: %s", err, s)
@@ -171,13 +182,13 @@ type instanceCollector struct {
 }
 
 // collect returns the status of each pod, in order.
-func (c instanceCollector) collect(ctx context.Context, pods []rolloutPod, component string) []keav1alpha1.InstanceStatus {
+func (c instanceCollector) collect(ctx context.Context, pods []rolloutPod, component string, ha bool) []keav1alpha1.InstanceStatus {
 	if len(pods) == 0 {
 		return nil
 	}
 	out := make([]keav1alpha1.InstanceStatus, 0, len(pods))
 	for _, p := range pods {
-		out = append(out, c.instance(ctx, p.pod, component))
+		out = append(out, c.instance(ctx, p.pod, component, ha))
 	}
 	return out
 }
@@ -247,7 +258,7 @@ func (c instanceCollector) controls(ctx context.Context, workload client.Object,
 }
 
 // instance collects one pod's status.
-func (c instanceCollector) instance(ctx context.Context, pod *corev1.Pod, component string) keav1alpha1.InstanceStatus {
+func (c instanceCollector) instance(ctx context.Context, pod *corev1.Pod, component string, ha bool) keav1alpha1.InstanceStatus {
 	st := keav1alpha1.InstanceStatus{Pod: pod.Name, ObservedTime: c.now().UTC().Format(time.RFC3339)}
 	notReady := func(reason, msg string) keav1alpha1.InstanceStatus {
 		st.Health, st.Reason, st.Message = keav1alpha1.InstanceHealthNotReady, reason, msg
@@ -261,29 +272,16 @@ func (c instanceCollector) instance(ctx context.Context, pod *corev1.Pod, compon
 	if running, msg := keaContainerRunning(pod, component); !running {
 		return notReady(reasonKeaNotRunning, msg)
 	}
-	ctx, cancel := context.WithTimeout(ctx, execTimeout)
-	defer cancel()
-	out, err := c.exec.Exec(ctx, pod.Namespace, pod.Name, component, health.StatusCommand(health.Port(component)))
-	if err != nil {
-		if isForbidden(err) {
-			return unknown(reasonStatusCollectionDenied,
-				"the operator is not allowed to exec into this pod to run status-get: "+err.Error())
-		}
-		// The command ran and failed: the operator did reach the pod, and
-		// it is Kea that gave no answer. That is an observation of the
-		// instance, not a failed collection.
-		var exit utilexec.ExitError
-		if errors.As(err, &exit) && exit.Exited() {
-			return notReady(health.ReasonNotResponding,
-				truncate(fmt.Sprintf("no answer to status-get on the probe control socket: %v", err)))
-		}
-		return unknown(reasonStatusCollectionFailed, "running status-get in the pod: "+err.Error())
-	}
-	s, err := health.Parse(out)
-	if err != nil {
+	s, noAnswer, err := c.keaStatus(ctx, pod, component)
+	switch {
+	case noAnswer:
+		return notReady(health.ReasonNotResponding, truncate(fmt.Sprintf("no answer to status-get on the probe control socket: %v", err)))
+	case err != nil && isForbidden(err):
+		return unknown(reasonStatusCollectionDenied, "the operator is not allowed to exec into this pod to run status-get: "+err.Error())
+	case err != nil:
 		return unknown(reasonStatusCollectionFailed, err.Error())
 	}
-	if a := health.Assess(s, health.ChecksDHCPService(component)); !a.Ready {
+	if a := health.Assess(s, health.ChecksDHCPService(component), ha); !a.Ready {
 		notReady(a.Reason, a.Message)
 	} else {
 		st.Health = keav1alpha1.InstanceHealthReady
@@ -292,6 +290,28 @@ func (c instanceCollector) instance(ctx context.Context, pod *corev1.Pod, compon
 		st.HA = haStatus(s.Args.HA[0])
 	}
 	return st
+}
+
+// keaStatus runs status-get in the pod's Kea container. noAnswer reports
+// that the command ran and failed: the operator did reach the pod, and it
+// is Kea that gave no answer. That is an observation of the server, not a
+// failed collection; err then says how the command failed.
+func (c instanceCollector) keaStatus(ctx context.Context, pod *corev1.Pod, component string) (s *health.Status, noAnswer bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, execTimeout)
+	defer cancel()
+	out, err := c.exec.Exec(ctx, pod.Namespace, pod.Name, component, health.StatusCommand(health.Port(component)))
+	if err != nil {
+		var exit utilexec.ExitError
+		if !isForbidden(err) && errors.As(err, &exit) && exit.Exited() {
+			return nil, true, err
+		}
+		if isForbidden(err) {
+			return nil, false, err
+		}
+		return nil, false, fmt.Errorf("running status-get in the pod: %w", err)
+	}
+	s, err = health.Parse(out)
+	return s, false, err
 }
 
 func haStatus(h health.HAStatus) *keav1alpha1.InstanceHAStatus {
@@ -347,6 +367,8 @@ var notReadyPriority = []string{
 	health.ReasonDatabaseUnavailable,
 	health.ReasonSocketsNotReady,
 	health.ReasonServiceDisabled,
+	health.ReasonHAStateUnknown,
+	health.ReasonHAJoining,
 }
 
 // readyCondition decides the Ready condition from the workload's ready
@@ -483,7 +505,7 @@ func reportHealth(ctx context.Context, c instanceCollector, workload client.Obje
 		}
 		return 0
 	}
-	collected := c.collect(ctx, pods, component)
+	collected := c.collect(ctx, pods, component, ha)
 	*instances = collected
 	status, reason, msg := readyCondition(readyReplicas, desired, collected)
 	setCondition(conditions, keav1alpha1.ConditionTypeReady, status, reason, msg)

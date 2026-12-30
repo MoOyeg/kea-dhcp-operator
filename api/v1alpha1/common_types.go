@@ -736,6 +736,14 @@ const (
 	// the latest one rolls out or fails. Its observedGeneration is the
 	// generation of the resource it describes.
 	ConditionTypeConfigApplied = "ConfigurationApplied"
+
+	// ConditionTypeRolloutBlocked is reported by a DHCPv4 HA pair that keeps
+	// memfile leases in pod-local storage, whose pods the operator lets a
+	// rolling update replace one at a time. It is True when the next pod
+	// cannot be replaced without losing leases and that will not change by
+	// itself; the reason and message say why and what to do. It is False
+	// while a rollout goes on and when none is pending.
+	ConditionTypeRolloutBlocked = "RolloutBlocked"
 )
 
 // Instance health values.
@@ -781,7 +789,11 @@ type ComponentStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Name of the ConfigMap holding the rendered Kea configuration.
+	// Name of the ConfigMap holding the Kea configuration rendered from the
+	// current spec. A DHCPv4 server with high availability has one ConfigMap
+	// per pod and no ConfigMap of this name: the value is the prefix their
+	// names share, followed in each by the pod ordinal and the configuration
+	// revision (<configMapRef>-<ordinal>-<first 10 characters of configHash>).
 	// +optional
 	ConfigMapRef string `json:"configMapRef,omitempty"`
 
