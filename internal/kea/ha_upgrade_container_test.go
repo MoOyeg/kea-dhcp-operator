@@ -516,20 +516,27 @@ func (p *upgradePair) roll(timeout time.Duration) []string {
 }
 
 // hold reconciles for d and fails when the partition leaves want. It
-// returns the last plan and every reason seen.
+// returns every reason seen and the plan of the first reconcile that began
+// once d had passed, so what the caller checks is what the operator decides
+// after the whole window, not just before its end. A window that counts
+// from a replacement starts when hold is called after the replacement.
 func (p *upgradePair) hold(d time.Duration, want int) (harollout.Plan, map[string]bool) {
 	p.t.Helper()
 	seen := map[string]bool{}
-	var plan harollout.Plan
-	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(300 * time.Millisecond) {
-		plan = p.decide()
+	end := time.Now().Add(d)
+	for {
+		at := time.Now()
+		plan := p.decide()
 		seen[plan.Reason] = true
 		if plan.Partition != want {
 			p.t.Fatalf("partition %d, want it held at %d: %s/%s: %s", plan.Partition, want, plan.Phase, plan.Reason, plan.Message)
 		}
+		if !at.Before(end) {
+			return plan, seen
+		}
 		p.statefulSet()
+		time.Sleep(300 * time.Millisecond)
 	}
-	return plan, seen
 }
 
 // clientID is the DHCP client identifier of client n, as udhcpc takes it and
@@ -1030,8 +1037,15 @@ func upgradeCommunicationLost(t *testing.T, k keaContainers) {
 	}
 	p.cut(0)
 	p.statefulSet()
+	// The replacement runs from here on, so the window of hold counts from
+	// no earlier than its start.
+	if len(p.replaced) != 1 || p.replaced[0] != 1 {
+		t.Fatalf("replaced %v before the isolation window, want the first pod", p.replaced)
+	}
+	replaced := time.Now()
 	plan, seen := p.hold(isolation, 1)
-	t.Logf("while cut off: the replacement is in HA state %s, reasons %v", p.state(1), seen)
+	t.Logf("while cut off, %s after the replacement started: the replacement is in HA state %s, reasons %v",
+		time.Since(replaced).Round(100*time.Millisecond), p.state(1), seen)
 	if plan.Phase != harollout.Blocked || plan.Reason != harollout.ReasonReplacementIsolated {
 		t.Errorf("with the replacement serving alone the operator says %s/%s: %s", plan.Phase, plan.Reason, plan.Message)
 	}
