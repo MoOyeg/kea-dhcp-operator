@@ -781,7 +781,11 @@ type ComponentStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Name of the ConfigMap holding the rendered Kea configuration.
+	// Name of the ConfigMap holding the Kea configuration rendered from the
+	// current spec. A DHCPv4 server with high availability has one ConfigMap
+	// per pod and no ConfigMap of this name: the value is the prefix their
+	// names share, followed in each by the pod ordinal and the configuration
+	// revision (<configMapRef>-<ordinal>-<first 10 characters of configHash>).
 	// +optional
 	ConfigMapRef string `json:"configMapRef,omitempty"`
 

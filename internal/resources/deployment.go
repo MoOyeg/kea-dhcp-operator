@@ -76,9 +76,12 @@ const (
 	// ConfigRevisionLabel marks a staged per-ordinal ConfigMap or Secret with
 	// the configuration revision it belongs to.
 	ConfigRevisionLabel = "kea.openshift.io/config-revision"
-	// ConfigRevisionAnnotation and PreviousConfigRevisionAnnotation sit on an
-	// HA StatefulSet and record the revision its template references and the
-	// one before it, which is kept for rollback.
+	// CredentialsRevisionLabel marks a staged configuration Secret with the
+	// (shortened) credentials revision rendered into it.
+	CredentialsRevisionLabel = "kea.openshift.io/credentials-revision"
+	// ConfigRevisionAnnotation and PreviousConfigRevisionAnnotation sit on a
+	// DHCP Deployment or StatefulSet and record the configuration revision its
+	// template references and the one before it, which is kept for rollback.
 	ConfigRevisionAnnotation         = "kea.openshift.io/config-revision"
 	PreviousConfigRevisionAnnotation = "kea.openshift.io/previous-config-revision"
 	// OperatorAnnotationPrefix is the prefix of the annotations the operator

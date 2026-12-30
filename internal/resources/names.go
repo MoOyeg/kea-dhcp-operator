@@ -74,9 +74,26 @@ func HAConfigMapRevisionName(crName, component string, ordinal int, revision str
 }
 
 // HAConfigSecretRevisionName is HAConfigMapRevisionName for the
-// configuration Secret that holds the rendered credentials.
-func HAConfigSecretRevisionName(crName, component string, ordinal int, revision string) string {
-	return fmt.Sprintf("%s-%s-config-%d-%s", crName, component, ordinal, revision)
+// configuration Secret that holds the rendered credentials. The name also
+// carries the credentials revision the Secret was rendered from, so a
+// rotation gets new objects and the pods that have not taken it keep reading
+// the credentials they started with.
+func HAConfigSecretRevisionName(crName, component string, ordinal int, revision, credentials string) string {
+	return fmt.Sprintf("%s-%s-config-%d-%s-%s", crName, component, ordinal, revision, credentials)
+}
+
+// ConfigMapRevisionName returns the name of a standalone DHCP server's
+// ConfigMap for one configuration revision. Like the HA objects, each
+// revision gets its own object: a pod only ever mounts the configuration its
+// pod template names, whatever the operator renders later.
+func ConfigMapRevisionName(crName, component, revision string) string {
+	return fmt.Sprintf("%s-%s-%s", crName, component, revision)
+}
+
+// ConfigSecretRevisionName is ConfigMapRevisionName for the configuration
+// Secret; see HAConfigSecretRevisionName for the credentials revision.
+func ConfigSecretRevisionName(crName, component, revision, credentials string) string {
+	return fmt.Sprintf("%s-%s-config-%s-%s", crName, component, revision, credentials)
 }
 
 // ShortRevision returns the part of a configuration hash used in staged
